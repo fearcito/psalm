@@ -1,0 +1,211 @@
+# Psalm Online: Deterministic Exploitation, Fixing, and Satori Integration
+
+## Summary
+
+Build `psalm online` as an additive layer over Psalm's existing taint engine. Psalm already provides security issue types, CWE metadata, framework-aware source/sink models, and complete source-to-sink traces. The online layer must turn those traces into safe runtime experiments, prove exploitability causally, apply deterministic fixes, prove the fixes, and publish only complete exploit-plus-fix findings to Satori.
+
+The fork is maintained as follows:
+
+- `master` mirrors `vimeo/psalm:master` without product changes.
+- `satori-online` contains the online verifier, recipe corpus, Satori integration, and fork releases.
+- Existing Psalm commands, report formats, plugin APIs, and ordinary analysis behavior remain compatible with upstream.
+- The first public version supports generic Composer/PSR-7 applications, Laravel, Symfony, and WordPress.
+
+## Public Interfaces
+
+Add two commands without changing the behavior of existing Psalm invocations:
+
+```text
+psalm verify [path] [--format=json] [--strict] [--deterministic-only]
+             [--exit-zero] [worker and timeout options]
+
+psalm online [--since=24h] [--limit=N] [--repos-file=FILE] [--out=DIR]
+             [--local-only] [--no-evolve] [--preflight] [--estimate]
+             [--calibrate] [--experiment-minutes=N]
+             [worker and timeout options]
+```
+
+`psalm verify` analyzes one checkout and is the command used by Satori. `psalm online` discovers or replays repositories, invokes the same verifier, evolves recipes, and optionally synchronizes proven results to Satori.
+
+Create a versioned `psalm-online/v1` JSON contract. Stdout must contain exactly one JSON document; progress, diagnostics, and structured timing events go to stderr. Do not change Psalm's existing JSON or SARIF schemas.
+
+Each finding contains:
+
+- Stable fingerprint derived from the issue type, canonical source/sink identities, relative path, and normalized trace shape rather than line number alone.
+- Psalm issue type, CWE identifiers, severity, title, relative source/sink locations, and the original taint trace.
+- Framework, application adapter, route/request plan, request input, and sink identity.
+- Verification status and causal evidence for the baseline, attack, negative control, and family-specific oracle.
+- Fix status, typed operator identifier, unified diff, validation commands, and proof-sandwich evidence.
+- Per-stage timings and a normalized failure category when verification or fixing is incomplete.
+
+For `psalm verify`, exit 0 means a completed run without publishable findings, exit 2 means one or more proven findings, and exit 1 means an operational failure. `--exit-zero` changes a completed finding-bearing run to exit 0 for Satori while preserving failures.
+
+## Architecture and Data Flow
+
+### 1. Static planning
+
+- Run Psalm's normal security/taint analysis and consume `Tainted*` issues plus `taint_trace`; do not build a competing PHP scanner.
+- Normalize each supported issue into a driveable-finding IR containing the source expression, sink call, trace steps, inferred types, framework, candidate route, request field, authentication requirements, dependencies, and required services.
+- Use Psalm's built-in dictionaries, library stubs, and automatically enabled Laravel, Symfony, and Doctrine plugins as the initial detection corpus.
+- Add detection recipes only for missing framework/library models. Compile them through allowlisted plugin operations for declaring sources, sinks, escapes, and transfers.
+- Reject candidates whose route, source, sink, or runtime input cannot be tied back to the static trace.
+
+### 2. Controlled application boot
+
+Never execute repository code directly on the research host. Online research uses controlled PHP images, disposable filesystems, unprivileged users, dropped capabilities, process/resource limits, and network access restricted to declared oracle services. Satori may use a local-disposable mode because its job container is already ephemeral, but it must retain process, filesystem, network, and timeout isolation.
+
+Implement these adapters:
+
+- **Generic Composer/PSR-7:** inspect Composer metadata and scripts, install dependencies in a disposable cache, locate a public front controller, and start the app with a controlled PHP server.
+- **Laravel:** derive configuration from `.env.example`, prefer SQLite when compatible, run migrations/seeds in the sandbox, enumerate routes with Artisan, and support seeded anonymous and authenticated sessions.
+- **Symfony:** create an isolated environment, prefer SQLite, run console migrations/fixtures when available, enumerate routes, and serve the public front controller without requiring the Symfony CLI.
+- **WordPress:** distinguish full WordPress repositories from plugins/themes. Provision pinned WordPress, MariaDB, and WP-CLI for plugins/themes; mount and activate the target; seed anonymous, subscriber, and administrator sessions. Run core repositories directly against the same disposable database fixture.
+
+The boot planner records every attempted command and classifies failures as dependency, build, configuration, migration, startup, route, authentication, timeout, or unsupported-environment failures. A failed boot is durable research data, never a security finding.
+
+### 3. Runtime instrumentation
+
+- Instrument only the disposable checkout, using location-aware PHP AST transformations based on the Psalm sink location.
+- Wrap or observe the planned sink, record a nonce-tagged normalized value and sink execution, and preserve the original result and exception behavior where safe.
+- Neutralize destructive sinks when the same causal security property can be established without executing the dangerous side effect.
+- Keep instrumentation separate from customer fixes and verify that it is removed before producing a patch.
+- Require an attack/control differential tied to both the planned source and sink. A 4xx/5xx response, exception, crash, reflected string, or sink reach by itself never proves exploitation.
+
+### 4. Version 1 oracle families
+
+Support these high-confidence families first:
+
+- **SQL injection (`TaintedSql`):** use an ephemeral seeded database and prove a match-all/match-none, read, or mutation differential.
+- **Command and code execution (`TaintedShell`, `TaintedEval`, `TaintedCallable`):** produce a sandbox-only nonce process or file marker and a match-none control.
+- **SSRF and URL control (`TaintedSSRF`, supported URL taints):** use an isolated callback service and require receipt of a unique nonce while a negative destination remains untouched.
+- **File/path traversal (`TaintedFile`):** use canary files inside and outside the permitted application directory while keeping both inside the outer sandbox.
+- **XSS (`TaintedHtml`, `TaintedTextWithQuotes`, `TaintedHtmlAttribute`, `TaintedUrlScheme`):** use context-aware payloads and a headless browser DOM/callback oracle; reflection alone is insufficient.
+- **Header injection and redirects (`TaintedHeader`, `TaintedRedirect`):** prove an exact response-header or destination differential with benign controls.
+- **Unsafe deserialization (`TaintedUnserialize`):** use a harmless in-sandbox gadget that emits a nonce marker.
+- **Include/eval (`TaintedInclude`, `TaintedEval`):** use controlled canary files or code markers with no host access.
+
+Keep unsupported Psalm security families visible in private metrics as `static-only`; do not silently label them verified.
+
+## Deterministic Fixing
+
+Fixes are typed, allowlisted AST operators. Never promote arbitrary repository patches as recipes.
+
+Initial operators:
+
+- Prepared statements and parameter binding for PDO, mysqli, Doctrine, Laravel, and compatible query builders.
+- Argument-vector process execution, or context-correct shell escaping only when the existing command semantics can be proven.
+- Canonicalization plus root-directory confinement for file operations.
+- Context-specific HTML, attribute, and URL escaping, including Blade- and Twig-aware transformations.
+- URL parsing and enforcement of an already existing host/scheme policy for SSRF.
+- CR/LF rejection and enforcement of an existing same-origin policy for headers and redirects.
+- `allowed_classes=false` or an inferred explicit allowlist when the application does not require arbitrary object deserialization.
+- Finite dispatch maps for includes, callables, and eval-like behavior when the permitted set is statically recoverable.
+
+Do not invent an authorization, host, redirect, filesystem, or compatibility policy. If a safe policy cannot be inferred, retain the exploit privately as `verified-unfixed` and do not publish it to Satori.
+
+Every accepted fix must pass the proof sandwich:
+
+1. Reproduce the exploit on the original tree.
+2. Apply exactly one typed fix operator.
+3. Parse the changed PHP, rerun Psalm, build the app, and run relevant repository tests.
+4. Re-run the attack and prove the exploit is blocked.
+5. Re-run benign and negative controls and prove expected behavior remains.
+6. Restore the vulnerable tree and reproduce the exploit again.
+
+The emitted patch contains only the customer fix. It must exclude instrumentation, generated configuration, credentials, caches, databases, and harness files.
+
+## Recipe Evolution and Governance
+
+Store separate versioned corpora for detection, exploitation, and fixing:
+
+```text
+corpus/detection-recipes/v2/
+corpus/exploit-recipes/v2/
+corpus/fix-recipes/v2/
+```
+
+- Detection recipes match framework/library symbols and compile to allowlisted Psalm plugin operations.
+- Exploit recipes match normalized trace shape, source kind, sink symbol, and adapter, then select a payload generator and oracle.
+- Fix recipes match typed AST plus semantic preconditions, then invoke one allowlisted operator.
+- Exact payloads, repository names, source excerpts, credentials, and replay evidence remain private under the run directory.
+- Public recipes must pass privacy lint that rejects repository identifiers, absolute paths, emails, tokens, secrets, long source excerpts, and exact customer payloads.
+
+Lifecycle:
+
+```text
+guidance -> candidate -> stable
+                      -> quarantined
+```
+
+AI may rank findings and propose missing abstractions, exploit candidates, or fix candidates. It cannot directly change customer code, publish findings, or promote recipes. A recipe becomes stable only after:
+
+- Positive and negative fixtures.
+- Successful deterministic replay and proof-sandwich validation.
+- At least two independent repository holdouts that were not used to create it.
+- No regression across every previously promoted recipe.
+- Privacy lint and schema validation.
+- Adversarial peer review of exploit causality, fix safety, and abstraction quality.
+
+Promotion commits may contain only recipes, fixtures, indexes, and required operator code. If a later replay or holdout regresses, quarantine the recipe automatically and keep the last known-good stable generation active.
+
+`psalm online` maintains durable state for repository revisions, fingerprints, attempts, artifacts, recipe generations, failures, and Satori synchronization. It supports deterministic `--repos-file` replay, bounded experimental runs without publication, preflight, host calibration, resource estimation, adaptive worker limits, graceful drain, resume, and storage garbage collection.
+
+## Satori Integration and Releases
+
+- Build signed and checksummed PHAR assets from `satori-online` and publish fork versions as `7.x.y-satori.N` GitHub releases.
+- The release workflow must not run Vimeo's announcement or upstream deployment jobs. It publishes only to `satoridev01/psalm`.
+- Use the `satoridev01` Git author identity for fork-owned commits and releases.
+- Before release, sync `master` from upstream, rebase `satori-online`, and rerun all gates.
+- Add a public playbook at `satori://code/php/psalm.yml` with 8 CPU, 16 GB memory, and a one-hour timeout.
+- The playbook always downloads the latest verified fork PHAR plus checksum and runs:
+
+```text
+psalm verify . --strict --deterministic-only --format=json --exit-zero
+```
+
+- Add parser identity `psalm-online` to Satori and map its verification and fix objects to the common Satori proof/fix UI.
+- Display the Psalm trace, reproducible safe PoC, oracle evidence, typed fix explanation, validation results, and unified patch.
+- Enable Satori's PR action only when the patch is non-empty and the full proof sandwich succeeded.
+- Online research publishes only `verified-fixed` findings. Static-only, exploit-only, unsafe-to-fix, and operational-failure cases remain in private durable state.
+- Default discovery targets public PHP repositories updated during `--since`, supports size and fork filters, deduplicates by repository revision and fingerprint, and excludes deliberately vulnerable training repositories from customer publication.
+
+## Metrics and Backtesting
+
+Record a funnel per vulnerability family, adapter, and recipe generation:
+
+```text
+discovered -> statically detected -> booted -> sink reached -> causally exploited
+           -> fix attempted -> fix proven -> peer reviewed -> published
+```
+
+Track counts and rates, p50/p95 duration, peak memory, checkout/build/cache time, oracle failures, fix rejection reasons, regressions, recipe reuse, and unique holdout success. Compare every generation with the last stable generation on the same pinned corpus before promotion.
+
+Build three corpora:
+
+- Small positive/negative fixtures for each source, sink, oracle, and fix operator.
+- Pinned vulnerable applications covering generic PHP, Laravel, Symfony, and WordPress.
+- Independent public-repository holdouts that are never used to synthesize recipes.
+
+Repositories deliberately designed to be vulnerable may be used for testing but must be tagged `benchmark-only` and can never be synchronized as customer findings.
+
+## Tests and Release Gates
+
+- Unit-test CLI parsing, IR normalization, fingerprints, AST instrumentation, recipe validation, privacy lint, lifecycle transitions, every oracle, and every fix operator.
+- Add positive and negative fixtures for every version 1 oracle family.
+- Add end-to-end vulnerable applications for generic Composer/PSR-7, Laravel, Symfony, and WordPress.
+- Verify that ordinary Psalm invocations retain their upstream output, exit behavior, JSON/SARIF schemas, and plugin compatibility.
+- Run only the targeted taint tests permitted by Psalm's contributor rules, plus PHAR tests, self-analysis, plugin tests, real-project checks, and the existing performance corpus.
+- Keep non-online static-analysis median runtime within 10% and peak memory within 15% of the same upstream commit.
+- Require every stable recipe to replay against all prior positives and negatives and at least two independent holdouts.
+- Before the first release, demonstrate at least five distinct vulnerability families with reproducible exploits and proven deterministic fixes, with generic PHP, Laravel, Symfony, and WordPress each represented at least once.
+- Run an end-to-end Satori test that installs the latest PHAR, parses the report, displays exploit/fix evidence, creates the proposed patch PR, and refuses to expose a finding lacking either proof.
+- Release only if the new generation is at least as accurate as the last stable generation and does not regress upstream Psalm when online mode is unused.
+
+## Chosen Defaults
+
+- Version 1 prioritizes the high-confidence core families instead of attempting all 27 Psalm taint families immediately.
+- WordPress is included alongside generic Composer/PSR-7, Laravel, and Symfony.
+- AI is allowed only for candidate generation behind deterministic promotion gates.
+- Satori publication requires both a causal exploit and a proven fix.
+- `master` tracks upstream and `satori-online` carries the product.
+- Satori and CLI distribution use the latest verified fork PHAR.
