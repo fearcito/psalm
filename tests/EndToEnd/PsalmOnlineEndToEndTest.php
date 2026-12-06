@@ -112,9 +112,9 @@ final class PsalmOnlineEndToEndTest extends TestCase
                 self::assertStringContainsString('VULNERABLE:', $affected);
                 self::assertStringContainsString('--data-urlencode', $proofCommand);
                 self::assertSame('oracle-proof', $proof['output_safety'] ?? null);
-                self::assertStringContainsString('=== Raw HTTP response ===', $proofOutput);
                 self::assertStringContainsString('=== Raw sandbox evidence ===', $proofOutput);
                 self::assertStringContainsString('=== Verification facts ===', $proofOutput);
+                self::assertStringContainsString('=== Raw HTTP response (bounded to 8000 bytes) ===', $proofOutput);
                 self::assertStringContainsString('benign control produced attack artifact: no', $proofOutput);
                 match ($family) {
                     'os-command-execution' => self::assertStringContainsString('id >', $proofCommand),

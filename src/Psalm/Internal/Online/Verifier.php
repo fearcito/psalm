@@ -465,9 +465,6 @@ final class Verifier
             ? substr($response, 0, self::MAX_RAW_RESPONSE_BYTES) . "\n[truncated]"
             : $response;
         $lines = [
-            '=== Raw HTTP response ===',
-            rtrim($rawResponse),
-            '',
             '=== Raw sandbox evidence ===',
             '$ cat ' . self::shellQuote($evidencePath),
         ];
@@ -482,6 +479,9 @@ final class Verifier
         $lines[] = 'attack artifact: ' . ($effectObserved ? 'observed' : 'absent');
         $lines[] = 'benign control reached same sink: ' . ($controlPassed ? 'yes' : 'no');
         $lines[] = 'benign control produced attack artifact: ' . ($controlEffectObserved ? 'yes' : 'no');
+        $lines[] = '';
+        $lines[] = '=== Raw HTTP response (bounded to ' . self::MAX_RAW_RESPONSE_BYTES . ' bytes) ===';
+        $lines[] = rtrim($rawResponse);
 
         return implode("\n", $lines);
     }
