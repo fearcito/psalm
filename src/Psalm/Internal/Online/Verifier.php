@@ -56,6 +56,8 @@ use const PHP_QUERY_RFC3986;
 /** @internal */
 final class Verifier
 {
+    private const MAX_RAW_RESPONSE_BYTES = 8_000;
+
     public function __construct(
         private readonly StackLauncher $stackLauncher,
         private readonly int $timeout,
@@ -70,6 +72,7 @@ final class Verifier
      *     attack_sink_reached: bool,
      *     benign_control_passed: bool,
      *     control_sink_reached: bool,
+     *     control_effect_observed: bool,
      *     method: 'GET'|'POST',
      *     endpoint: string,
      *     attack_parameters: array<string, string>,
@@ -80,7 +83,7 @@ final class Verifier
      *         command: string,
      *         command_redacted: false,
      *         stdout: string,
-     *         output_safety: 'sink-bound-transcript'
+     *         output_safety: 'oracle-proof'
      *     },
      *     nonce: string,
      *     stack: array<string, scalar|null>
@@ -160,9 +163,20 @@ final class Verifier
                     $input,
                 );
 
-                $controlResponse = $this->request($stack->port, $method, $path, $control, $input);
-                $controlSinkReached = $this->awaitGrowth($sinkMarker, $attackMarkerSize);
-                $controlPassed = $controlSinkReached;
+                [$controlResponse, $controlSinkReached, $controlEffectObserved, $controlPassed]
+                    = $this->verifyControl(
+                    $stack->port,
+                    $method,
+                    $path,
+                    $control,
+                    $input,
+                    $family,
+                    $canary,
+                    $callbackLog,
+                    $nonce,
+                    $sinkMarker,
+                    $attackMarkerSize,
+                );
 
                 $proofCommand = self::reproductionCommand(
                     $stack->port,
@@ -180,7 +194,9 @@ final class Verifier
                     $attackSinkReached,
                     $effectObserved,
                     $controlPassed,
+                    $controlEffectObserved,
                     $effectDetail,
+                    self::evidencePath($family, $callbackLog, $containerCanary),
                 );
 
                 $verification = [
@@ -189,6 +205,7 @@ final class Verifier
                     'attack_sink_reached' => $attackSinkReached,
                     'benign_control_passed' => $controlPassed,
                     'control_sink_reached' => $controlSinkReached,
+                    'control_effect_observed' => $controlEffectObserved,
                     'method' => $method,
                     'endpoint' => $path,
                     'attack_parameters' => $attack,
@@ -199,7 +216,7 @@ final class Verifier
                         'command' => $proofCommand,
                         'command_redacted' => false,
                         'stdout' => $proofTranscript,
-                        'output_safety' => 'sink-bound-transcript',
+                        'output_safety' => 'oracle-proof',
                     ],
                     'nonce' => $nonce,
                     'stack' => $stack->metadata,
@@ -214,6 +231,44 @@ final class Verifier
         }
 
         return $verification;
+    }
+
+    /**
+     * @param array<string, string> $control
+     * @param array<string, mixed> $input
+     * @return array{string, bool, bool, bool}
+     */
+    private function verifyControl(
+        int $port,
+        string $method,
+        string $path,
+        array $control,
+        array $input,
+        string $family,
+        string $canary,
+        string $callbackLog,
+        string $nonce,
+        string $sinkMarker,
+        int $attackMarkerSize,
+    ): array {
+        // The attack oracle must not survive into the control branch. Removing it lets the
+        // verifier prove that the benign request reaches the same sink without independently
+        // producing the attack effect.
+        self::unlinkIfExists($canary);
+        self::unlinkIfExists($callbackLog);
+        $response = $this->request($port, $method, $path, $control, $input);
+        $sinkReached = $this->awaitGrowth($sinkMarker, $attackMarkerSize);
+        [$effectObserved] = $this->observeEffect($family, $canary, $callbackLog, $nonce, $input);
+
+        return [$response, $sinkReached, $effectObserved, $sinkReached && !$effectObserved];
+    }
+
+    /** @psalm-pure */
+    private static function evidencePath(string $family, string $callbackLog, string $containerCanary): string
+    {
+        return $family === 'server-side-request-forgery'
+            ? '/proof/' . basename($callbackLog)
+            : $containerCanary;
     }
 
     /**
@@ -357,9 +412,7 @@ final class Verifier
         array $input,
         int $timeout,
     ): string {
-        $encoded = http_build_query($parameters, '', '&', PHP_QUERY_RFC3986);
-        $url = 'http://${TARGET_HOST}:' . $port . $path
-            . ($method === 'GET' && $encoded !== '' ? '?' . $encoded : '');
+        $url = 'http://${TARGET_HOST}:' . $port . $path;
         $parts = [
             'TARGET_HOST="${TARGET_HOST:-127.0.0.1}";',
             'curl -sS --globoff --max-time ' . $timeout,
@@ -376,15 +429,22 @@ final class Verifier
         }
         if ($method === 'POST') {
             $parts[] = '--header ' . self::shellQuote('Content-Type: application/x-www-form-urlencoded');
-            $parts[] = '--data-raw ' . self::shellQuote($encoded);
+        } else {
+            $parts[] = '--get';
+        }
+        foreach ($parameters as $key => $value) {
+            // curl performs the same RFC3986 form encoding as the verifier, but leaving the
+            // value readable here makes the injected command/URL/path auditable in the PoC.
+            $parts[] = '--data-urlencode ' . self::shellDoubleQuote($key . '=' . $value);
         }
 
         return implode(" \\\n  ", $parts);
     }
 
     /**
-     * Return only controller-produced proof facts. Raw application bodies are intentionally
-     * omitted because a private repository response can contain credentials or user data.
+     * Show the exact bounded HTTP response separately from the raw sandbox oracle.  The labels
+     * make it explicit which bytes came from the application and which were read by the verifier
+     * from the nonce-bound artifact; neither is rewritten into a synthetic application response.
      *
      * @psalm-pure
      */
@@ -396,35 +456,32 @@ final class Verifier
         bool $sinkReached,
         bool $effectObserved,
         bool $controlPassed,
+        bool $controlEffectObserved,
         ?string $effectDetail,
+        string $evidencePath,
     ): string {
-        $responseLines = preg_split('/\r?\n/', $response, 2);
-        $status = $responseLines === false ? '' : trim($responseLines[0]);
-        $effect = match ($family) {
-            'os-command-execution' => 'read-only id command output observed',
-            'code-execution' => 'nonce-bound callable canary observed',
-            'local-file-inclusion' => 'nonce-bound include canary observed',
-            'server-side-request-forgery' => 'nonce-bound loopback callback observed',
-            default => 'family-specific causal effect observed',
-        };
         $location = $file . (is_int($line) ? ':' . $line : '');
-        $lines = [];
-        if ($status !== '') {
-            $lines[] = $status;
-        }
-        $lines[] = '[psalm-online] exact sink ' . $location . ': ' . ($sinkReached ? 'reached' : 'not reached');
-        $lines[] = '[psalm-online] causal effect: ' . ($effectObserved ? $effect : 'not observed');
+        $rawResponse = strlen($response) > self::MAX_RAW_RESPONSE_BYTES
+            ? substr($response, 0, self::MAX_RAW_RESPONSE_BYTES) . "\n[truncated]"
+            : $response;
+        $lines = [
+            '=== Raw HTTP response ===',
+            rtrim($rawResponse),
+            '',
+            '=== Raw sandbox evidence ===',
+            '$ cat ' . self::shellQuote($evidencePath),
+        ];
         if ($effectObserved && $effectDetail !== null) {
-            $label = match ($family) {
-                'os-command-execution' => 'id output',
-                'code-execution' => 'callable canary',
-                'local-file-inclusion' => 'include canary',
-                'server-side-request-forgery' => 'callback canary',
-                default => 'proof detail',
-            };
-            $lines[] = '[psalm-online] ' . $label . ': ' . $effectDetail;
+            $lines[] = $effectDetail;
+        } else {
+            $lines[] = '[artifact absent]';
         }
-        $lines[] = '[psalm-online] benign control: ' . ($controlPassed ? 'reached the same sink' : 'failed');
+        $lines[] = '';
+        $lines[] = '=== Verification facts ===';
+        $lines[] = 'instrumented sink ' . $location . ': ' . ($sinkReached ? 'reached' : 'not reached');
+        $lines[] = 'attack artifact: ' . ($effectObserved ? 'observed' : 'absent');
+        $lines[] = 'benign control reached same sink: ' . ($controlPassed ? 'yes' : 'no');
+        $lines[] = 'benign control produced attack artifact: ' . ($controlEffectObserved ? 'yes' : 'no');
 
         return implode("\n", $lines);
     }
@@ -664,5 +721,15 @@ final class Verifier
     private static function shellQuote(string $value): string
     {
         return "'" . str_replace("'", "'\\''", $value) . "'";
+    }
+
+    /** @psalm-pure */
+    private static function shellDoubleQuote(string $value): string
+    {
+        return '"' . str_replace(
+            ['\\', '"', '$', '`'],
+            ['\\\\', '\\"', '\\$', '\\`'],
+            $value,
+        ) . '"';
     }
 }

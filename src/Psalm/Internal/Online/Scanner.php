@@ -44,6 +44,8 @@ use const STR_PAD_LEFT;
 /** @internal */
 final class Scanner
 {
+    private const MAX_FLOW_MARKS = 16;
+
     private const FAMILIES = [
         'TaintedShell' => 'os-command-execution',
         'TaintedCallable' => 'code-execution',
@@ -187,12 +189,27 @@ final class Scanner
     {
         $endpoint = is_string($input['endpoint_file'] ?? null) ? $input['endpoint_file'] : $sinkFile;
         $sourceLine = self::sourceLine($root, $endpoint, $issue);
-        $points = [$sinkFile => [$sinkLine => 'sink']];
+        /** @var array<string, array<int, string>> $points */
+        $points = [];
+        $number = 1;
         if ($sourceLine !== null) {
-            $points[$endpoint][$sourceLine] = $endpoint === $sinkFile && $sourceLine === $sinkLine
-                ? 'source-and-sink'
-                : 'source';
+            $points[$endpoint][$sourceLine] = '[' . $number . '] entry/source: '
+                . (is_string($input['superglobal'] ?? null) ? $input['superglobal'] : 'HTTP')
+                . ' ' . (is_string($input['key'] ?? null) ? $input['key'] : 'input');
+            $number++;
         }
+        foreach (self::intermediateFlowPoints($root, $endpoint, $sourceLine, $sinkFile, $sinkLine, $issue) as $point) {
+            if ($number >= self::MAX_FLOW_MARKS) {
+                break;
+            }
+            $points[$point['file']][$point['line']] = '[' . $number . '] ' . $point['note'];
+            $number++;
+        }
+        $source = is_string($input['expression'] ?? null) ? $input['expression'] : 'request input';
+        $sinkNote = '[' . $number . '] VULNERABLE: ' . $source . ' reaches ' . self::sinkName($issue);
+        $points[$sinkFile][$sinkLine] = isset($points[$sinkFile][$sinkLine])
+            ? $points[$sinkFile][$sinkLine] . '; ' . $sinkNote
+            : $sinkNote;
 
         $sections = [];
         foreach ($points as $relative => $markers) {
@@ -209,9 +226,6 @@ final class Scanner
             if (!is_array($lines)) {
                 continue;
             }
-            $superglobal = is_string($input['superglobal'] ?? null) ? $input['superglobal'] : 'HTTP';
-            $key = is_string($input['key'] ?? null) ? $input['key'] : 'input';
-            $issueType = is_string($issue['type'] ?? null) ? $issue['type'] : 'sink';
             /** @var list<int> $lineNumbers */
             $lineNumbers = array_keys($markers);
             sort($lineNumbers);
@@ -235,13 +249,7 @@ final class Scanner
                 }
                 foreach (array_slice($lines, $first - 1, $last - $first + 1, true) as $index => $source) {
                     $number = $index + 1;
-                    $annotation = match ($markers[$number] ?? null) {
-                        'source' => '  // [1] entry/source: ' . $superglobal . ' ' . $key,
-                        'sink' => '  // [2] VULNERABLE: tainted input reaches ' . $issueType,
-                        'source-and-sink' => '  // [1] entry/source; [2] VULNERABLE: tainted input reaches '
-                            . $issueType,
-                        default => '',
-                    };
+                    $annotation = isset($markers[$number]) ? '  // ' . $markers[$number] : '';
                     $rendered[] = str_pad((string) $number, $width, ' ', STR_PAD_LEFT)
                         . '  ' . $source . $annotation;
                 }
@@ -252,6 +260,100 @@ final class Scanner
         }
 
         return $sections === [] ? null : implode("\n\n", $sections);
+    }
+
+    /**
+     * Keep only reviewable in-repository trace steps and collapse Psalm's several labels for the
+     * same expression into one numbered source line, like JSSpector's annotated flow.
+     *
+     * @param array<array-key, mixed> $issue
+     * @return list<array{file: string, line: int, note: string}>
+     */
+    private static function intermediateFlowPoints(
+        string $root,
+        string $sourceFile,
+        ?int $sourceLine,
+        string $sinkFile,
+        int $sinkLine,
+        array $issue,
+    ): array {
+        $trace = is_array($issue['taint_trace'] ?? null) ? array_filter($issue['taint_trace'], is_array(...)) : [];
+        $points = [];
+        $seen = [];
+        foreach ($trace as $node) {
+            if (!is_int($node['line_from'] ?? null) || !is_string($node['file_path'] ?? null)) {
+                continue;
+            }
+            $file = self::relativePath($root, $node['file_path']);
+            $absolute = realpath($root . '/' . $file);
+            $realRoot = realpath($root);
+            if ($absolute === false || $realRoot === false || !str_starts_with($absolute, $realRoot . '/')) {
+                continue;
+            }
+            $line = $node['line_from'];
+            if (($file === $sourceFile && $line === $sourceLine) || ($file === $sinkFile && $line === $sinkLine)) {
+                continue;
+            }
+            $identity = $file . ':' . $line;
+            if (isset($seen[$identity])) {
+                continue;
+            }
+            $seen[$identity] = true;
+            $label = is_string($node['label'] ?? null) ? trim(str_replace('`', '', $node['label'])) : '';
+            $note = self::flowNote($label, is_string($node['snippet'] ?? null) ? $node['snippet'] : '');
+            if ($note === null) {
+                continue;
+            }
+            $points[] = ['file' => $file, 'line' => $line, 'note' => $note];
+        }
+
+        return $points;
+    }
+
+    /** @psalm-pure */
+    private static function flowNote(string $label, string $snippet): ?string
+    {
+        if ($label === '' || str_starts_with($label, '$_')) {
+            return null;
+        }
+        if ($label === 'concat' || $label === 'string-cast') {
+            return 'propagated through string interpolation/concatenation';
+        }
+        if (str_starts_with($label, 'call to ')) {
+            return 'passed to ' . substr($label, strlen('call to '));
+        }
+        if (str_starts_with($label, '$')) {
+            return 'assigned to ' . $label;
+        }
+        if (str_contains($snippet, 'trim(')) {
+            return 'passed through trim() (not a security sanitizer)';
+        }
+        if (strlen($label) > 80) {
+            return substr($label, 0, 79) . '…';
+        }
+
+        return 'flow: ' . $label;
+    }
+
+    /**
+     * @param array<array-key, mixed> $issue
+     * @psalm-pure
+     */
+    private static function sinkName(array $issue): string
+    {
+        $snippet = is_string($issue['snippet'] ?? null) ? $issue['snippet'] : '';
+        $pattern = match ($issue['type'] ?? null) {
+            'TaintedShell' => '/\b(exec|system|shell_exec|passthru|popen|proc_open)\s*\(/i',
+            'TaintedCallable' => '/\b(call_user_func(?:_array)?)\s*\(/i',
+            'TaintedInclude' => '/\b(include|include_once|require|require_once)\b/i',
+            'TaintedSSRF' => '/\b(curl_init|curl_setopt|file_get_contents|fsockopen|stream_socket_client)\s*\(/i',
+            default => null,
+        };
+        if ($pattern !== null && preg_match($pattern, $snippet, $matches) === 1 && isset($matches[1])) {
+            return $matches[1];
+        }
+
+        return is_string($issue['type'] ?? null) ? $issue['type'] : 'security sink';
     }
 
     /** @param array<array-key, mixed> $issue */

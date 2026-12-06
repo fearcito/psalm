@@ -105,18 +105,30 @@ final class PsalmOnlineEndToEndTest extends TestCase
                 self::assertTrue($verification['exploited'] ?? false);
                 self::assertTrue($verification['causal_effect_observed'] ?? false);
                 self::assertTrue($verification['benign_control_passed'] ?? false);
+                self::assertFalse($verification['control_effect_observed'] ?? true);
                 self::assertSame('compose', $stack['strategy'] ?? null);
                 self::assertStringContainsString('[1]', $affected);
                 self::assertStringContainsString('[2]', $affected);
+                self::assertStringContainsString('VULNERABLE:', $affected);
+                self::assertStringContainsString('--data-urlencode', $proofCommand);
+                self::assertSame('oracle-proof', $proof['output_safety'] ?? null);
+                self::assertStringContainsString('=== Raw HTTP response ===', $proofOutput);
+                self::assertStringContainsString('=== Raw sandbox evidence ===', $proofOutput);
+                self::assertStringContainsString('=== Verification facts ===', $proofOutput);
+                self::assertStringContainsString('benign control produced attack artifact: no', $proofOutput);
                 match ($family) {
-                    'os-command-execution' => self::assertStringContainsString('id%20%3E%20', $proofCommand),
-                    'code-execution' => self::assertStringContainsString('callable canary:', $proofOutput),
-                    'local-file-inclusion' => self::assertStringContainsString('include canary:', $proofOutput),
-                    'server-side-request-forgery' => self::assertStringContainsString('callback canary:', $proofOutput),
+                    'os-command-execution' => self::assertStringContainsString('id >', $proofCommand),
+                    'code-execution' => self::assertStringContainsString('psalm_online_callable_', $proofCommand),
+                    'local-file-inclusion' => self::assertStringContainsString('/psalm-online-proof/include-', $proofCommand),
+                    'server-side-request-forgery' => self::assertStringContainsString(
+                        'http://psalm-online-callback:8080/',
+                        $proofCommand,
+                    ),
                     default => self::fail('Unexpected Psalm online family'),
                 };
                 if ($family === 'os-command-execution') {
-                    self::assertStringContainsString('id output: uid=', $proofOutput);
+                    self::assertStringContainsString('uid=', $proofOutput);
+                    self::assertStringContainsString('gid=', $proofOutput);
                 }
                 self::assertTrue($finding['fix']['proven'] ?? false);
                 self::assertTrue($finding['fix']['attack_blocked'] ?? false);
