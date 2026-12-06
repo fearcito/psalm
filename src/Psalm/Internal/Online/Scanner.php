@@ -29,6 +29,7 @@ use function preg_match;
 use function preg_match_all;
 use function realpath;
 use function rename;
+use function sort;
 use function str_contains;
 use function str_replace;
 use function str_starts_with;
@@ -211,25 +212,39 @@ final class Scanner
             $superglobal = is_string($input['superglobal'] ?? null) ? $input['superglobal'] : 'HTTP';
             $key = is_string($input['key'] ?? null) ? $input['key'] : 'input';
             $issueType = is_string($issue['type'] ?? null) ? $issue['type'] : 'sink';
+            /** @var list<int> $lineNumbers */
             $lineNumbers = array_keys($markers);
-            $first = max(1, min($lineNumbers) - 4);
-            $last = min(count($lines), max($lineNumbers) + 8);
-            if ($last - $first > 27) {
-                $first = max(1, $sinkLine - 7);
-                $last = min(count($lines), $sinkLine + 10);
+            sort($lineNumbers);
+            /** @var list<array{int, int}> $windows */
+            $windows = [];
+            foreach ($lineNumbers as $lineNumber) {
+                $first = max(1, $lineNumber - 4);
+                $last = min(count($lines), $lineNumber + 8);
+                $previous = count($windows) - 1;
+                if ($previous >= 0 && $first <= $windows[$previous][1] + 2) {
+                    $windows[$previous][1] = max($windows[$previous][1], $last);
+                    continue;
+                }
+                $windows[] = [$first, $last];
             }
-            $width = strlen((string) $last);
+            $width = strlen((string) count($lines));
             $rendered = [];
-            foreach (array_slice($lines, $first - 1, $last - $first + 1, true) as $index => $source) {
-                $number = $index + 1;
-                $annotation = match ($markers[$number] ?? null) {
-                    'source' => '  // [1] entry/source: ' . $superglobal . ' ' . $key,
-                    'sink' => '  // [2] VULNERABLE: tainted input reaches ' . $issueType,
-                    'source-and-sink' => '  // [1] entry/source; [2] VULNERABLE: tainted input reaches '
-                        . $issueType,
-                    default => '',
-                };
-                $rendered[] = str_pad((string) $number, $width, ' ', STR_PAD_LEFT) . '  ' . $source . $annotation;
+            foreach ($windows as $windowIndex => [$first, $last]) {
+                if ($windowIndex > 0) {
+                    $rendered[] = '…';
+                }
+                foreach (array_slice($lines, $first - 1, $last - $first + 1, true) as $index => $source) {
+                    $number = $index + 1;
+                    $annotation = match ($markers[$number] ?? null) {
+                        'source' => '  // [1] entry/source: ' . $superglobal . ' ' . $key,
+                        'sink' => '  // [2] VULNERABLE: tainted input reaches ' . $issueType,
+                        'source-and-sink' => '  // [1] entry/source; [2] VULNERABLE: tainted input reaches '
+                            . $issueType,
+                        default => '',
+                    };
+                    $rendered[] = str_pad((string) $number, $width, ' ', STR_PAD_LEFT)
+                        . '  ' . $source . $annotation;
+                }
             }
             $sections[] = '- `' . $relative . "`\n\n  ```\n  "
                 . implode("\n  ", $rendered)

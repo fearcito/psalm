@@ -30,7 +30,7 @@ use const JSON_UNESCAPED_SLASHES;
 /** @internal */
 final class SatoriSynchronizer
 {
-    private const SNAPSHOT_FORMAT = 'psalm-online-satori-v3';
+    private const SNAPSHOT_FORMAT = 'psalm-online-satori-v4';
 
     public function __construct(private readonly ProcessRunner $processRunner)
     {
