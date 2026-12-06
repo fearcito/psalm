@@ -6,23 +6,24 @@ namespace Psalm\Internal\Online;
 
 use Amp\CancelledException;
 use Amp\Socket\ConnectException;
-use Amp\Socket\InternetAddress;
 use Amp\TimeoutCancellation;
 use RuntimeException;
 
 use function Amp\ByteStream\buffer;
 use function Amp\Socket\connect;
-use function Amp\Socket\listen;
 use function Amp\delay;
 use function abs;
 use function array_map;
 use function array_splice;
 use function base64_encode;
+use function basename;
 use function bin2hex;
+use function clearstatcache;
 use function explode;
 use function file_exists;
 use function file_get_contents;
 use function file_put_contents;
+use function filesize;
 use function hash;
 use function http_build_query;
 use function implode;
@@ -50,14 +51,13 @@ use function unlink;
 use const DIRECTORY_SEPARATOR;
 use const JSON_THROW_ON_ERROR;
 use const JSON_UNESCAPED_SLASHES;
-use const PHP_BINARY;
 use const PHP_QUERY_RFC3986;
 
 /** @internal */
 final class Verifier
 {
     public function __construct(
-        private readonly ProcessRunner $processRunner,
+        private readonly StackLauncher $stackLauncher,
         private readonly int $timeout,
     ) {
     }
@@ -76,9 +76,14 @@ final class Verifier
      *     control_parameters: array<string, string>,
      *     attack_response_sha256: string,
      *     control_response_sha256: string,
+     *     proof: array{
+     *         command: string,
+     *         command_redacted: false,
+     *         stdout: string,
+     *         output_safety: 'sink-bound-transcript'
+     *     },
      *     nonce: string,
-     *     target_server_stderr_sha256: string,
-     *     callback_server_stderr_sha256: ?string
+     *     stack: array<string, scalar|null>
      * }
      */
     public function verify(array $finding, string $root, string $proofDirectory): array
@@ -96,86 +101,87 @@ final class Verifier
         $canary = $proofDirectory . DIRECTORY_SEPARATOR . 'canary-' . $nonce;
         $sinkMarker = $proofDirectory . DIRECTORY_SEPARATOR . 'sink-' . $nonce . '.log';
         $callbackLog = $proofDirectory . DIRECTORY_SEPARATOR . 'callback-' . $nonce . '.log';
+        $containerCanary = '/psalm-online-proof/' . basename($canary);
+        $containerSinkMarker = '/psalm-online-proof/' . basename($sinkMarker);
         $callableName = 'psalm_online_callable_' . $nonce;
-        $prepend = $proofDirectory . DIRECTORY_SEPARATOR . 'prepend-' . $nonce . '.php';
-        $prependCode = '<?php function ' . $callableName . '(...$_psalmOnlineIgnored): void { file_put_contents('
-            . self::phpString($canary) . ', ' . self::phpString($nonce) . '); }';
-        if (file_put_contents($prepend, $prependCode) === false) {
-            throw new RuntimeException('Could not create the callable verification helper');
+        $instrumentation = self::instrumentSink(
+            $finding,
+            $root,
+            $containerSinkMarker,
+            $nonce,
+            $callableName,
+            $containerCanary,
+        );
+        $callbackRouter = $proofDirectory . DIRECTORY_SEPARATOR . 'callback-router-' . $nonce . '.php';
+        $routerCode = '<?php file_put_contents('
+            . self::phpString('/proof/' . basename($callbackLog))
+            . ', (string) ($_SERVER["REQUEST_URI"] ?? "") . "\\n", FILE_APPEND); '
+            . 'header("Content-Type: text/plain"); echo '
+            . self::phpString($nonce)
+            . ';';
+        if (file_put_contents($callbackRouter, $routerCode) === false) {
+            throw new RuntimeException('Could not create the verification controller');
         }
-        $instrumentation = self::instrumentSink($finding, $root, $sinkMarker, $nonce);
-        $callback = null;
-        $callbackPort = null;
-
         try {
-            if ($family === 'server-side-request-forgery') {
-                $callbackPort = self::availablePort();
-                $router = $proofDirectory . DIRECTORY_SEPARATOR . 'callback-router-' . $nonce . '.php';
-                $routerCode = '<?php file_put_contents('
-                    . self::phpString($callbackLog)
-                    . ', (string) ($_SERVER["REQUEST_URI"] ?? "") . "\\n", FILE_APPEND); '
-                    . 'header("Content-Type: text/plain"); echo '
-                    . self::phpString($nonce)
-                    . ';';
-                if (file_put_contents($router, $routerCode) === false) {
-                    throw new RuntimeException('Could not create the SSRF callback router');
-                }
-                $callback = $this->processRunner->start(
-                    [PHP_BINARY, '-S', '127.0.0.1:' . $callbackPort, $router],
-                    $proofDirectory,
-                );
-                $this->awaitServer($callbackPort);
-            }
-
-            $targetPort = self::availablePort();
-            $target = $this->processRunner->start(
-                [
-                    PHP_BINARY,
-                    '-d',
-                    'auto_prepend_file=' . $prepend,
-                    '-S',
-                    '127.0.0.1:' . $targetPort,
-                    '-t',
-                    $root,
-                ],
-                $root,
-            );
+            $stack = $this->stackLauncher->launch($root, $proofDirectory, $callbackRouter, $finding);
             try {
-                $this->awaitServer($targetPort);
+                $this->awaitServer($stack->port);
                 [$attack, $control] = $this->payloads(
                     $family,
                     $input,
                     $nonce,
-                    $canary,
+                    $containerCanary,
                     $proofDirectory,
-                    $callbackPort,
+                    '/psalm-online-proof',
+                    'http://psalm-online-callback:8080',
+                    'http://localhost:' . (string) ($stack->metadata['container_port'] ?? 80) . '/',
                     $callableName,
                 );
                 $method = ($input['superglobal'] ?? 'GET') === 'POST' ? 'POST' : 'GET';
                 $entrypoint = is_string($input['endpoint_file'] ?? null) && $input['endpoint_file'] !== ''
                     ? $input['endpoint_file']
                     : $file;
+                if ($stack->documentRoot !== '' && str_starts_with($entrypoint, $stack->documentRoot . '/')) {
+                    $entrypoint = substr($entrypoint, strlen($stack->documentRoot) + 1);
+                }
                 $path = '/' . self::urlPath($entrypoint);
 
                 self::unlinkIfExists($sinkMarker);
                 self::unlinkIfExists($canary);
                 self::unlinkIfExists($callbackLog);
-                $attackResponse = $this->request($targetPort, $method, $path, $attack, $input);
-                $attackSinkReached = file_exists($sinkMarker);
+                $attackResponse = $this->request($stack->port, $method, $path, $attack, $input);
+                $attackSinkReached = $this->awaitFile($sinkMarker);
+                $attackMarkerSize = $attackSinkReached ? (int) filesize($sinkMarker) : 0;
                 $effectObserved = match ($family) {
-                    'os-command-execution', 'code-execution', 'local-file-inclusion' => file_exists($canary)
-                        && trim((string) file_get_contents($canary)) === $nonce,
-                    'server-side-request-forgery' => file_exists($callbackLog)
-                        && str_contains((string) file_get_contents($callbackLog), '/' . $nonce),
+                    'os-command-execution', 'code-execution', 'local-file-inclusion' => $this->awaitContent(
+                        $canary,
+                        $nonce,
+                    ),
+                    'server-side-request-forgery' => $this->awaitContent($callbackLog, '/' . $nonce),
                     default => false,
                 };
 
-                self::unlinkIfExists($sinkMarker);
-                self::unlinkIfExists($canary);
-                self::unlinkIfExists($callbackLog);
-                $controlResponse = $this->request($targetPort, $method, $path, $control, $input);
-                $controlSinkReached = file_exists($sinkMarker);
+                $controlResponse = $this->request($stack->port, $method, $path, $control, $input);
+                $controlSinkReached = $this->awaitGrowth($sinkMarker, $attackMarkerSize);
                 $controlPassed = $controlSinkReached;
+
+                $proofCommand = self::reproductionCommand(
+                    $stack->port,
+                    $method,
+                    $path,
+                    $attack,
+                    $input,
+                    $this->timeout,
+                );
+                $proofTranscript = self::proofTranscript(
+                    $family,
+                    $file,
+                    $finding['line'] ?? null,
+                    $attackResponse,
+                    $attackSinkReached,
+                    $effectObserved,
+                    $controlPassed,
+                );
 
                 $verification = [
                     'exploited' => $attackSinkReached && $effectObserved && $controlPassed,
@@ -189,24 +195,23 @@ final class Verifier
                     'control_parameters' => $control,
                     'attack_response_sha256' => hash('sha256', $attackResponse),
                     'control_response_sha256' => hash('sha256', $controlResponse),
+                    'proof' => [
+                        'command' => $proofCommand,
+                        'command_redacted' => false,
+                        'stdout' => $proofTranscript,
+                        'output_safety' => 'sink-bound-transcript',
+                    ],
                     'nonce' => $nonce,
+                    'stack' => $stack->metadata,
                 ];
             } finally {
-                $targetResult = $target->stop();
-                $callbackResult = $callback?->stop();
+                $stack->stop();
             }
         } finally {
             if (file_put_contents($instrumentation['file'], $instrumentation['code']) === false) {
                 throw new RuntimeException('Could not restore the instrumented sink file');
             }
         }
-
-        /** @psalm-suppress PossiblyUndefinedVariable The code below is reached only after the inner finally. */
-        $verification['target_server_stderr_sha256'] = hash('sha256', $targetResult->stderr);
-        /** @psalm-suppress PossiblyUndefinedVariable The code below is reached only after the inner finally. */
-        $verification['callback_server_stderr_sha256'] = $callbackResult === null
-            ? null
-            : hash('sha256', $callbackResult->stderr);
 
         return $verification;
     }
@@ -221,7 +226,9 @@ final class Verifier
         string $nonce,
         string $canary,
         string $proofDirectory,
-        ?int $callbackPort,
+        string $containerProofDirectory,
+        string $callbackBaseUrl,
+        string $stackControlUrl,
         string $callableName,
     ): array {
         $key = is_string($input['key'] ?? null) ? $input['key'] : '';
@@ -230,7 +237,7 @@ final class Verifier
             : 'strlen';
         $controlUrl = is_string($input['control_url'] ?? null)
             ? $input['control_url']
-            : 'http://localhost:' . $callbackPort . '/control';
+            : $stackControlUrl;
         return match ($family) {
             'os-command-execution' => [
                 [$key => self::encodeInput(
@@ -246,13 +253,18 @@ final class Verifier
                 ],
                 [$key => self::encodeInput($input, $controlCallable), 'argument' => 'hello'],
             ],
-            'local-file-inclusion' => $this->includePayloads($input, $key, $nonce, $canary, $proofDirectory),
-            'server-side-request-forgery' => $callbackPort === null
-                ? throw new RuntimeException('SSRF verification requires a callback port')
-                : [
+            'local-file-inclusion' => $this->includePayloads(
+                $input,
+                $key,
+                $nonce,
+                $canary,
+                $proofDirectory,
+                $containerProofDirectory,
+            ),
+            'server-side-request-forgery' => [
                     [$key => self::encodeInput(
                         $input,
-                        'http://127.0.0.1:' . $callbackPort . '/' . $nonce . self::urlSuffix($input),
+                        $callbackBaseUrl . '/' . $nonce . self::urlSuffix($input),
                     )],
                     [$key => self::encodeInput(
                         $input,
@@ -273,8 +285,10 @@ final class Verifier
         string $nonce,
         string $canary,
         string $proofDirectory,
+        string $containerProofDirectory,
     ): array {
-        $payload = $proofDirectory . DIRECTORY_SEPARATOR . 'include-' . $nonce . '.php';
+        $payloadName = 'include-' . $nonce . '.php';
+        $payload = $proofDirectory . DIRECTORY_SEPARATOR . $payloadName;
         $code = '<?php file_put_contents(' . self::phpString($canary) . ', '
             . self::phpString($nonce) . '); echo ' . self::phpString($nonce) . ';';
         if (file_put_contents($payload, $code) === false) {
@@ -282,9 +296,10 @@ final class Verifier
         }
 
         $suffix = is_string($input['sink_suffix'] ?? null) ? $input['sink_suffix'] : '';
-        $attack = $suffix !== '' && str_ends_with($payload, $suffix)
-            ? substr($payload, 0, -strlen($suffix))
-            : $payload;
+        $containerPayload = $containerProofDirectory . '/' . $payloadName;
+        $attack = $suffix !== '' && str_ends_with($containerPayload, $suffix)
+            ? substr($containerPayload, 0, -strlen($suffix))
+            : $containerPayload;
         $controlFile = 'home.php';
         $control = $suffix !== '' && substr($controlFile, -strlen($suffix)) === $suffix
             ? substr($controlFile, 0, -strlen($suffix))
@@ -326,11 +341,95 @@ final class Verifier
     }
 
     /**
+     * Build a copy-pasteable equivalent of the exact HTTP request sent by the verifier.
+     * The command contains only verifier-generated payloads and the locally allocated port;
+     * application output and credentials are deliberately excluded.
+     *
+     * @param array<string, string> $parameters
+     * @param array<string, mixed> $input
+     * @psalm-pure
+     */
+    private static function reproductionCommand(
+        int $port,
+        string $method,
+        string $path,
+        array $parameters,
+        array $input,
+        int $timeout,
+    ): string {
+        $encoded = http_build_query($parameters, '', '&', PHP_QUERY_RFC3986);
+        $url = 'http://${TARGET_HOST}:' . $port . $path
+            . ($method === 'GET' && $encoded !== '' ? '?' . $encoded : '');
+        $parts = [
+            'TARGET_HOST="${TARGET_HOST:-127.0.0.1}";',
+            'curl -sS --globoff --max-time ' . $timeout,
+            '--request ' . $method,
+            '--include',
+            '--url "' . $url . '"',
+        ];
+        $cookies = is_array($input['required_cookies'] ?? null) ? $input['required_cookies'] : [];
+        if ($cookies !== []) {
+            $parts[] = '--header ' . self::shellQuote('Cookie: ' . implode('; ', array_map(
+                static fn(mixed $cookie): string => (string) $cookie . '=psalm-online',
+                $cookies,
+            )));
+        }
+        if ($method === 'POST') {
+            $parts[] = '--header ' . self::shellQuote('Content-Type: application/x-www-form-urlencoded');
+            $parts[] = '--data-raw ' . self::shellQuote($encoded);
+        }
+
+        return implode(" \\\n  ", $parts);
+    }
+
+    /**
+     * Return only controller-produced proof facts. Raw application bodies are intentionally
+     * omitted because a private repository response can contain credentials or user data.
+     *
+     * @psalm-pure
+     */
+    private static function proofTranscript(
+        string $family,
+        string $file,
+        mixed $line,
+        string $response,
+        bool $sinkReached,
+        bool $effectObserved,
+        bool $controlPassed,
+    ): string {
+        $responseLines = preg_split('/\r?\n/', $response, 2);
+        $status = $responseLines === false ? '' : trim($responseLines[0]);
+        $effect = match ($family) {
+            'os-command-execution' => 'nonce-bound command canary observed',
+            'code-execution' => 'nonce-bound callable canary observed',
+            'local-file-inclusion' => 'nonce-bound include canary observed',
+            'server-side-request-forgery' => 'nonce-bound loopback callback observed',
+            default => 'family-specific causal effect observed',
+        };
+        $location = $file . (is_int($line) ? ':' . $line : '');
+        $lines = [];
+        if ($status !== '') {
+            $lines[] = $status;
+        }
+        $lines[] = '[psalm-online] exact sink ' . $location . ': ' . ($sinkReached ? 'reached' : 'not reached');
+        $lines[] = '[psalm-online] causal effect: ' . ($effectObserved ? $effect : 'not observed');
+        $lines[] = '[psalm-online] benign control: ' . ($controlPassed ? 'reached the same sink' : 'failed');
+
+        return implode("\n", $lines);
+    }
+
+    /**
      * @param array<string, mixed> $finding
      * @return array{file: string, code: string}
      */
-    private static function instrumentSink(array $finding, string $root, string $marker, string $nonce): array
-    {
+    private static function instrumentSink(
+        array $finding,
+        string $root,
+        string $marker,
+        string $nonce,
+        string $callableName,
+        string $canary,
+    ): array {
         $relative = $finding['file'] ?? null;
         $line = $finding['line'] ?? null;
         $issueType = $finding['issue_type'] ?? null;
@@ -386,6 +485,12 @@ final class Verifier
         $indent = substr($candidate, 0, strlen($candidate) - strlen(ltrim($candidate)));
         $statement = $indent . '\\file_put_contents(' . self::phpString($marker) . ', '
             . self::phpString($nonce . "\n") . ', FILE_APPEND);' . "\n";
+        if ($issueType === 'TaintedCallable') {
+            $statement = $indent . 'if (!\\function_exists(' . self::phpString($callableName) . ')) { function '
+                . $callableName . '(...$_psalmOnlineIgnored): void { \\file_put_contents('
+                . self::phpString($canary) . ', ' . self::phpString($nonce) . '); } }' . "\n"
+                . $statement;
+        }
         array_splice($lines, $index, 0, [$statement]);
         if (file_put_contents($file, implode('', $lines)) === false) {
             throw new RuntimeException('Could not instrument the reported sink');
@@ -437,16 +542,44 @@ final class Verifier
         throw new RuntimeException('PHP verification server did not start on port ' . $port);
     }
 
-    private static function availablePort(): int
+    private function awaitFile(string $path): bool
     {
-        $server = listen('127.0.0.1:0');
-        $address = $server->getAddress();
-        $server->close();
-        if (!$address instanceof InternetAddress) {
-            throw new RuntimeException('Could not allocate a TCP port');
-        }
+        $deadline = microtime(true) + 1.0;
+        do {
+            if (file_exists($path)) {
+                return true;
+            }
+            delay(0.025);
+        } while (microtime(true) < $deadline);
+        return false;
+    }
 
-        return $address->getPort();
+    private function awaitContent(string $path, string $needle): bool
+    {
+        $deadline = microtime(true) + 1.0;
+        do {
+            if (file_exists($path)) {
+                $content = file_get_contents($path);
+                if (is_string($content) && str_contains($content, $needle)) {
+                    return true;
+                }
+            }
+            delay(0.025);
+        } while (microtime(true) < $deadline);
+        return false;
+    }
+
+    private function awaitGrowth(string $path, int $previousSize): bool
+    {
+        $deadline = microtime(true) + 1.0;
+        do {
+            clearstatcache(true, $path);
+            if (file_exists($path) && (int) filesize($path) > $previousSize) {
+                return true;
+            }
+            delay(0.025);
+        } while (microtime(true) < $deadline);
+        return false;
     }
 
     /**

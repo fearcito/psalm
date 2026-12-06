@@ -29,6 +29,7 @@ final class Options
         public readonly int $limit,
         public readonly string $outputDirectory,
         public readonly int $scanTimeout,
+        public readonly int $buildTimeout,
         public readonly int $verifyTimeout,
         public readonly bool $fix,
         public readonly bool $satoriSync,
@@ -55,6 +56,7 @@ final class Options
         $limit = 20;
         $output = null;
         $scan_timeout = 300;
+        $build_timeout = 600;
         $verify_timeout = 30;
         $fix = true;
         $satori_sync = false;
@@ -96,6 +98,10 @@ final class Options
 
                 case '--verify-timeout':
                     $verify_timeout = self::positiveInteger($name, self::value($name, $inline, $arguments));
+                    break;
+
+                case '--build-timeout':
+                    $build_timeout = self::positiveInteger($name, self::value($name, $inline, $arguments));
                     break;
 
                 case '--no-fix':
@@ -143,6 +149,7 @@ final class Options
             max(1, $limit),
             $output,
             $scan_timeout,
+            $build_timeout,
             $verify_timeout,
             $fix,
             $satori_sync,

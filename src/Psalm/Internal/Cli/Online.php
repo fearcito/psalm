@@ -13,6 +13,7 @@ use Psalm\Internal\Online\ProcessRunner;
 use Psalm\Internal\Online\RepositoryManager;
 use Psalm\Internal\Online\SatoriSynchronizer;
 use Psalm\Internal\Online\Scanner;
+use Psalm\Internal\Online\StackLauncher;
 use Psalm\Internal\Online\Verifier;
 use RuntimeException;
 use SebastianBergmann\Diff\Differ;
@@ -95,7 +96,10 @@ final class Online
             $processRunner = new ProcessRunner();
             $repositoryManager = new RepositoryManager($processRunner);
             $scanner = new Scanner($processRunner, $psalm, $options->scanTimeout);
-            $verifier = new Verifier($processRunner, $options->verifyTimeout);
+            $verifier = new Verifier(
+                new StackLauncher($processRunner, $options->buildTimeout, $options->verifyTimeout),
+                $options->verifyTimeout,
+            );
             $fixer = new Fixer();
             $targets = $repositoryManager->targets($options);
             $findings = [];
@@ -294,7 +298,23 @@ final class Online
 
             return self::persistFinding($findingArtifacts, $finding);
         } catch (Throwable $e) {
-            $finding['error'] = $e->getMessage();
+            if (str_starts_with($e->getMessage(), 'operational-failure:')) {
+                $finding['verification'] = [
+                    'exploited' => false,
+                    'causal_effect_observed' => false,
+                    'benign_control_passed' => false,
+                    'supported' => true,
+                    'operational_failure' => true,
+                    'reason' => $e->getMessage(),
+                ];
+                $finding['fix'] = [
+                    'available' => false,
+                    'proven' => false,
+                    'reason' => 'verification-operational-failure',
+                ];
+            } else {
+                $finding['error'] = $e->getMessage();
+            }
             return self::persistFinding($findingArtifacts, $finding);
         }
     }
@@ -361,6 +381,10 @@ final class Online
             $findings,
             static fn(array $finding): bool => ($finding['fix']['proven'] ?? false) === true,
         ));
+        $operationalFailures = count(array_filter(
+            $findings,
+            static fn(array $finding): bool => ($finding['verification']['operational_failure'] ?? false) === true,
+        ));
 
         return [
             'schema' => 'psalm-online/v1',
@@ -372,6 +396,7 @@ final class Online
                 'static_findings' => count($findings),
                 'exploited' => $exploited,
                 'proven_fixes' => $fixed,
+                'operational_failures' => $operationalFailures,
                 'families' => $families,
             ],
             'repository_errors' => $repositoryErrors,
@@ -420,6 +445,7 @@ Options:
   --limit=20               Maximum repositories (default: 20)
   --out=DIR                Durable private output root (default: ./runs/psalm-online)
   --scan-timeout=SECONDS   Timeout for each static scan (default: 300)
+  --build-timeout=SECONDS  Timeout for building the repository's real stack (default: 600)
   --verify-timeout=SECONDS Timeout for each runtime action (default: 30)
   --no-fix                 Verify findings without synthesizing fixes
   --satori-sync            Create private Satori issues for verified exploits

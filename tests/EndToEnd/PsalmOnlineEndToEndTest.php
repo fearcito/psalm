@@ -88,6 +88,7 @@ final class PsalmOnlineEndToEndTest extends TestCase
                 self::assertTrue($finding['verification']['exploited'] ?? false);
                 self::assertTrue($finding['verification']['causal_effect_observed'] ?? false);
                 self::assertTrue($finding['verification']['benign_control_passed'] ?? false);
+                self::assertSame('compose', $finding['verification']['stack']['strategy'] ?? null);
                 self::assertTrue($finding['fix']['proven'] ?? false);
                 self::assertTrue($finding['fix']['attack_blocked'] ?? false);
                 self::assertTrue($finding['fix']['benign_control_passed'] ?? false);

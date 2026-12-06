@@ -8,8 +8,11 @@ use JsonException;
 use RuntimeException;
 
 use function array_filter;
+use function array_keys;
+use function array_slice;
 use function array_unique;
 use function array_values;
+use function count;
 use function file_exists;
 use function file_get_contents;
 use function file_put_contents;
@@ -20,6 +23,8 @@ use function is_dir;
 use function is_int;
 use function is_string;
 use function json_decode;
+use function max;
+use function min;
 use function preg_match;
 use function preg_match_all;
 use function realpath;
@@ -33,6 +38,7 @@ use function trim;
 
 use const JSON_THROW_ON_ERROR;
 use const PHP_BINARY;
+use const STR_PAD_LEFT;
 
 /** @internal */
 final class Scanner
@@ -156,6 +162,7 @@ final class Scanner
                 'title' => self::title($family),
                 'file' => $file,
                 'line' => $line,
+                'affected' => self::affected($root, $file, $line, $input, $issue),
                 'input' => $input,
                 'verification_supported' => $directVerification,
                 'verification_limit_reason' => $directVerification ? null : 'stored-taint-requires-multi-step-state',
@@ -165,6 +172,91 @@ final class Scanner
         }
 
         return $findings;
+    }
+
+    /**
+     * Build the same kind of reviewable source-to-sink excerpt exposed by JSSpector. The excerpt
+     * is derived only from files inside the checkout and is bounded so a report cannot accidentally
+     * embed an entire source file.
+     *
+     * @param array<string, mixed> $input
+     * @param array<array-key, mixed> $issue
+     */
+    private static function affected(string $root, string $sinkFile, int $sinkLine, array $input, array $issue): ?string
+    {
+        $endpoint = is_string($input['endpoint_file'] ?? null) ? $input['endpoint_file'] : $sinkFile;
+        $sourceLine = self::sourceLine($root, $endpoint, $issue);
+        $points = [$sinkFile => [$sinkLine => 'sink']];
+        if ($sourceLine !== null) {
+            $points[$endpoint][$sourceLine] = $endpoint === $sinkFile && $sourceLine === $sinkLine
+                ? 'source-and-sink'
+                : 'source';
+        }
+
+        $sections = [];
+        foreach ($points as $relative => $markers) {
+            $rootPath = realpath($root);
+            $path = realpath($root . '/' . $relative);
+            if ($rootPath === false || $path === false || !str_starts_with($path, $rootPath . '/')) {
+                continue;
+            }
+            $code = file_get_contents($path);
+            if (!is_string($code)) {
+                continue;
+            }
+            $lines = preg_split('/\r?\n/', $code);
+            if (!is_array($lines)) {
+                continue;
+            }
+            $superglobal = is_string($input['superglobal'] ?? null) ? $input['superglobal'] : 'HTTP';
+            $key = is_string($input['key'] ?? null) ? $input['key'] : 'input';
+            $issueType = is_string($issue['type'] ?? null) ? $issue['type'] : 'sink';
+            $lineNumbers = array_keys($markers);
+            $first = max(1, min($lineNumbers) - 4);
+            $last = min(count($lines), max($lineNumbers) + 8);
+            if ($last - $first > 27) {
+                $first = max(1, $sinkLine - 7);
+                $last = min(count($lines), $sinkLine + 10);
+            }
+            $width = strlen((string) $last);
+            $rendered = [];
+            foreach (array_slice($lines, $first - 1, $last - $first + 1, true) as $index => $source) {
+                $number = $index + 1;
+                $annotation = match ($markers[$number] ?? null) {
+                    'source' => '  // [1] entry/source: ' . $superglobal . ' ' . $key,
+                    'sink' => '  // [2] VULNERABLE: tainted input reaches ' . $issueType,
+                    'source-and-sink' => '  // [1] entry/source; [2] VULNERABLE: tainted input reaches '
+                        . $issueType,
+                    default => '',
+                };
+                $rendered[] = str_pad((string) $number, $width, ' ', STR_PAD_LEFT) . '  ' . $source . $annotation;
+            }
+            $sections[] = '- `' . $relative . "`\n\n  ```\n  "
+                . implode("\n  ", $rendered)
+                . "\n  ```";
+        }
+
+        return $sections === [] ? null : implode("\n\n", $sections);
+    }
+
+    /** @param array<array-key, mixed> $issue */
+    private static function sourceLine(string $root, string $endpoint, array $issue): ?int
+    {
+        $trace = is_array($issue['taint_trace'] ?? null) ? array_filter($issue['taint_trace'], is_array(...)) : [];
+        foreach ($trace as $node) {
+            if (!is_int($node['line_from'] ?? null) || !is_string($node['file_path'] ?? null)) {
+                continue;
+            }
+            if (self::relativePath($root, $node['file_path']) !== $endpoint) {
+                continue;
+            }
+            $label = is_string($node['label'] ?? null) ? $node['label'] : '';
+            if (str_starts_with($label, '$_')) {
+                return $node['line_from'];
+            }
+        }
+
+        return null;
     }
 
     private static function config(string $root): string

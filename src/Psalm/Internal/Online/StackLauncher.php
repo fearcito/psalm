@@ -1,0 +1,593 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Psalm\Internal\Online;
+
+use JsonException;
+use RuntimeException;
+
+use function array_filter;
+use function array_key_first;
+use function array_keys;
+use function array_values;
+use function basename;
+use function bin2hex;
+use function count;
+use function dirname;
+use function file_get_contents;
+use function file_put_contents;
+use function get_object_vars;
+use function hash;
+use function implode;
+use function is_array;
+use function is_dir;
+use function is_file;
+use function is_int;
+use function is_string;
+use function json_decode;
+use function json_encode;
+use function max;
+use function microtime;
+use function preg_match;
+use function random_bytes;
+use function realpath;
+use function str_contains;
+use function str_replace;
+use function str_starts_with;
+use function strtolower;
+use function trim;
+use function usleep;
+
+use const DIRECTORY_SEPARATOR;
+use const JSON_PRETTY_PRINT;
+use const JSON_THROW_ON_ERROR;
+use const JSON_UNESCAPED_SLASHES;
+
+/**
+ * Builds and launches the repository's declared application stack in Docker. There is deliberately
+ * no host-PHP or reduced-server fallback: a failed selected strategy is an operational failure.
+ *
+ * @internal
+ */
+final class StackLauncher
+{
+    public function __construct(
+        private readonly ProcessRunner $processRunner,
+        private readonly int $buildTimeout,
+        private readonly int $launchTimeout,
+    ) {
+    }
+
+    /** @param array<string, mixed> $finding */
+    public function launch(
+        string $root,
+        string $proofDirectory,
+        string $callbackRouter,
+        array $finding,
+    ): RunningStack {
+        $this->requireDocker();
+        $suffix = strtolower(bin2hex(random_bytes(6)));
+        $network = 'psalm-online-' . $suffix;
+        $callback = 'psalm-online-callback-' . $suffix;
+        $cleanup = [];
+
+        $this->checked(['docker', 'network', 'create', $network], $root, $this->launchTimeout);
+        $cleanup[] = ['docker', 'network', 'rm', $network];
+
+        try {
+            $this->startCallback($network, $callback, $proofDirectory, $callbackRouter, $root);
+            $cleanup = [
+                ['docker', 'rm', '-f', $callback],
+                ...$cleanup,
+            ];
+
+            $compose = self::composeManifest($root);
+            if ($compose !== null) {
+                return $this->launchCompose(
+                    $root,
+                    $proofDirectory,
+                    $finding,
+                    $compose,
+                    $network,
+                    $suffix,
+                    $cleanup,
+                );
+            }
+
+            $dockerfile = self::dockerfile($root, $finding);
+            if ($dockerfile !== null) {
+                return $this->launchDockerfile(
+                    $root,
+                    $proofDirectory,
+                    $dockerfile,
+                    $network,
+                    $suffix,
+                    $cleanup,
+                );
+            }
+
+            return $this->launchPhpProject(
+                $root,
+                $proofDirectory,
+                $finding,
+                $network,
+                $suffix,
+                $cleanup,
+            );
+        } catch (\Throwable $e) {
+            foreach ($cleanup as $command) {
+                try {
+                    $this->processRunner->run($command, $root, $this->launchTimeout);
+                } catch (\Throwable) {
+                }
+            }
+            throw $e;
+        }
+    }
+
+    private function requireDocker(): void
+    {
+        $result = $this->processRunner->run(
+            ['docker', 'info', '--format', '{{.ServerVersion}}'],
+            '/',
+            $this->launchTimeout,
+        );
+        if ($result->exitCode !== 0 || trim($result->stdout) === '') {
+            throw new RuntimeException('operational-failure: Docker is required to build the real application stack');
+        }
+    }
+
+    private function startCallback(
+        string $network,
+        string $name,
+        string $proofDirectory,
+        string $router,
+        string $root,
+    ): void {
+        $command = [
+            'docker', 'run', '--detach', '--name', $name,
+            '--network', $network, '--network-alias', 'psalm-online-callback',
+            '--read-only', '--tmpfs', '/tmp:rw,noexec,nosuid,size=16m',
+            '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+            '--pids-limit', '64', '--memory', '128m', '--cpus', '0.25',
+            '--volume', $proofDirectory . ':/proof:rw',
+            'php:8.3-cli-alpine',
+            'php', '-S', '0.0.0.0:8080', '/proof/' . basename($router),
+        ];
+        $this->checked($command, $root, $this->buildTimeout);
+    }
+
+    /**
+     * @param array<string, mixed> $finding
+     * @param list<non-empty-list<string>> $cleanup
+     */
+    private function launchCompose(
+        string $root,
+        string $proofDirectory,
+        array $finding,
+        string $manifest,
+        string $network,
+        string $suffix,
+        array &$cleanup,
+    ): RunningStack {
+        $configResult = $this->checked(
+            ['docker', 'compose', '--project-directory', $root, '-f', $manifest, 'config', '--format', 'json'],
+            $root,
+            $this->launchTimeout,
+        );
+        try {
+            /** @var mixed $decoded */
+            $decoded = json_decode($configResult->stdout, true, 512, JSON_THROW_ON_ERROR);
+            /** @var mixed $resolvedModel */
+            $resolvedModel = json_decode($configResult->stdout, false, 512, JSON_THROW_ON_ERROR);
+        } catch (JsonException $e) {
+            throw new RuntimeException('operational-failure: Compose did not produce a valid resolved model', 0, $e);
+        }
+        if (!is_array($decoded)
+            || !is_array($decoded['services'] ?? null)
+            || !$resolvedModel instanceof \stdClass
+            || !isset($resolvedModel->services)
+            || !$resolvedModel->services instanceof \stdClass
+        ) {
+            throw new RuntimeException('operational-failure: Compose has no services');
+        }
+        /** @var array<string, array<string, mixed>> $services */
+        $services = $decoded['services'];
+        if ($services === []) {
+            throw new RuntimeException('operational-failure: Compose has no valid services');
+        }
+
+        $service = self::composeService($root, $finding, $services);
+        $definition = $services[$service];
+        $port = self::composeTargetPort($definition);
+        if ($port === null) {
+            throw new RuntimeException('operational-failure: Selected Compose service does not declare an HTTP port');
+        }
+
+        $serviceModels = get_object_vars($resolvedModel->services);
+        $definitionModel = $serviceModels[$service] ?? null;
+        if (!$definitionModel instanceof \stdClass) {
+            throw new RuntimeException('operational-failure: Selected Compose service has no resolved model');
+        }
+        $definitionModel->ports = [(object) [
+            'target' => $port,
+            'host_ip' => '127.0.0.1',
+            'protocol' => 'tcp',
+        ]];
+        $volumes = isset($definitionModel->volumes) && is_array($definitionModel->volumes)
+            ? $definitionModel->volumes
+            : [];
+        $volumes[] = (object) [
+            'type' => 'bind',
+            'source' => $proofDirectory,
+            'target' => '/psalm-online-proof',
+            'read_only' => false,
+        ];
+        $definitionModel->volumes = $volumes;
+        $networks = isset($definitionModel->networks) && $definitionModel->networks instanceof \stdClass
+            ? $definitionModel->networks
+            : new \stdClass();
+        $networks->psalm_online_controller = new \stdClass();
+        $definitionModel->networks = $networks;
+        $resolvedModel->services->{$service} = $definitionModel;
+        $allNetworks = isset($resolvedModel->networks) && $resolvedModel->networks instanceof \stdClass
+            ? $resolvedModel->networks
+            : new \stdClass();
+        $allNetworks->psalm_online_controller = (object) ['external' => true, 'name' => $network];
+        $resolvedModel->networks = $allNetworks;
+        $resolved = $proofDirectory . DIRECTORY_SEPARATOR . 'compose-' . $suffix . '.json';
+        file_put_contents(
+            $resolved,
+            json_encode($resolvedModel, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR),
+        );
+        $project = 'psalmonline' . $suffix;
+        $composeCommand = ['docker', 'compose', '-p', $project, '-f', $resolved];
+        $cleanup = [
+            [...$composeCommand, 'down', '--volumes', '--remove-orphans', '--rmi', 'local'],
+            ...$cleanup,
+        ];
+        $this->checked([...$composeCommand, 'up', '--build', '--detach'], $root, $this->buildTimeout);
+        $published = $this->composePort($composeCommand, $service, $port, $root);
+
+        return new RunningStack(
+            $this->processRunner,
+            $published,
+            '',
+            ['strategy' => 'compose', 'service' => $service, 'container_port' => $port],
+            $cleanup,
+            $this->launchTimeout,
+        );
+    }
+
+    /** @param list<non-empty-list<string>> $cleanup */
+    private function launchDockerfile(
+        string $root,
+        string $proofDirectory,
+        string $dockerfile,
+        string $network,
+        string $suffix,
+        array &$cleanup,
+    ): RunningStack {
+        $context = dirname($dockerfile);
+        $image = 'psalm-online-project:' . $suffix;
+        $name = 'psalm-online-project-' . $suffix;
+        $this->checked(
+            ['docker', 'build', '--tag', $image, '--file', $dockerfile, $context],
+            $root,
+            $this->buildTimeout,
+        );
+        $port = $this->imagePort($image, $dockerfile, $root);
+        $cleanup = [
+            ['docker', 'rm', '-f', $name],
+            ['docker', 'image', 'rm', '-f', $image],
+            ...$cleanup,
+        ];
+        $this->checked(
+            self::dockerRun($name, $network, $proofDirectory, $image, $port),
+            $root,
+            $this->launchTimeout,
+        );
+        $published = $this->containerPort($name, $port, $root);
+
+        return new RunningStack(
+            $this->processRunner,
+            $published,
+            '',
+            ['strategy' => 'dockerfile', 'container_port' => $port],
+            $cleanup,
+            $this->launchTimeout,
+        );
+    }
+
+    /**
+     * @param array<string, mixed> $finding
+     * @param list<non-empty-list<string>> $cleanup
+     */
+    private function launchPhpProject(
+        string $root,
+        string $proofDirectory,
+        array $finding,
+        string $network,
+        string $suffix,
+        array &$cleanup,
+    ): RunningStack {
+        $endpoint = is_array($finding['input'] ?? null) && is_string($finding['input']['endpoint_file'] ?? null)
+            ? $finding['input']['endpoint_file']
+            : null;
+        if ($endpoint === null || !is_file($root . DIRECTORY_SEPARATOR . $endpoint)) {
+            throw new RuntimeException(
+                'operational-failure: repository has no declared stack and no executable PHP HTTP entrypoint',
+            );
+        }
+
+        $documentRoot = is_file($root . DIRECTORY_SEPARATOR . 'public' . DIRECTORY_SEPARATOR . 'index.php')
+            ? 'public'
+            : '';
+        $dockerfile = $proofDirectory . DIRECTORY_SEPARATOR . 'Dockerfile.php-project';
+        file_put_contents($dockerfile, self::phpProjectDockerfile($documentRoot));
+        $image = 'psalm-online-php-project:' . $suffix;
+        $name = 'psalm-online-php-project-' . $suffix;
+        $this->checked(
+            ['docker', 'build', '--tag', $image, '--file', $dockerfile, $root],
+            $root,
+            $this->buildTimeout,
+        );
+        $cleanup = [
+            ['docker', 'rm', '-f', $name],
+            ['docker', 'image', 'rm', '-f', $image],
+            ...$cleanup,
+        ];
+        $this->checked(
+            self::dockerRun($name, $network, $proofDirectory, $image, 8080),
+            $root,
+            $this->launchTimeout,
+        );
+        $published = $this->containerPort($name, 8080, $root);
+
+        return new RunningStack(
+            $this->processRunner,
+            $published,
+            $documentRoot,
+            ['strategy' => 'php-project-adapter', 'container_port' => 8080],
+            $cleanup,
+            $this->launchTimeout,
+        );
+    }
+
+    /**
+     * @return non-empty-list<string>
+     * @psalm-pure
+     */
+    private static function dockerRun(
+        string $name,
+        string $network,
+        string $proofDirectory,
+        string $image,
+        int $port,
+    ): array {
+        return [
+            'docker', 'run', '--detach', '--name', $name,
+            '--network', $network,
+            '--tmpfs', '/tmp:rw,nosuid,size=128m', '--tmpfs', '/run:rw,nosuid,size=16m',
+            '--cap-drop', 'ALL', '--cap-add', 'CHOWN', '--cap-add', 'SETUID', '--cap-add', 'SETGID',
+            '--security-opt', 'no-new-privileges',
+            '--pids-limit', '256', '--memory', '2g', '--cpus', '2',
+            '--volume', $proofDirectory . ':/psalm-online-proof:rw',
+            '--publish', '127.0.0.1::' . $port,
+            $image,
+        ];
+    }
+
+    private function imagePort(string $image, string $dockerfile, string $root): int
+    {
+        $definition = file_get_contents($dockerfile);
+        if (is_string($definition)
+            && preg_match('/^\s*EXPOSE\s+(\d+)(?:\/tcp)?\s*$/mi', $definition, $declared) === 1
+        ) {
+            return isset($declared[1]) ? (int) $declared[1] : 0;
+        }
+        $result = $this->checked(
+            ['docker', 'image', 'inspect', $image, '--format', '{{json .Config.ExposedPorts}}'],
+            $root,
+            $this->launchTimeout,
+        );
+        try {
+            /** @var mixed $ports */
+            $ports = json_decode(trim($result->stdout), true, 32, JSON_THROW_ON_ERROR);
+        } catch (JsonException $e) {
+            throw new RuntimeException('operational-failure: Docker image ports could not be inspected', 0, $e);
+        }
+        if (!is_array($ports) || $ports === []) {
+            throw new RuntimeException('operational-failure: Dockerfile image does not expose an HTTP port');
+        }
+        foreach (array_keys($ports) as $specification) {
+            if (is_string($specification)
+                && preg_match('/^(\d+)\/tcp$/', $specification, $matches) === 1
+            ) {
+                return isset($matches[1]) ? (int) $matches[1] : 0;
+            }
+        }
+        throw new RuntimeException('operational-failure: Dockerfile image exposes no TCP port');
+    }
+
+    private function containerPort(string $name, int $port, string $root): int
+    {
+        $deadline = microtime(true) + (float) $this->launchTimeout;
+        do {
+            $result = $this->processRunner->run(
+                ['docker', 'port', $name, $port . '/tcp'],
+                $root,
+                $this->launchTimeout,
+            );
+            $published = self::publishedPort($result->stdout);
+            if ($result->exitCode === 0 && $published !== null) {
+                return $published;
+            }
+            usleep(50_000);
+        } while (microtime(true) < $deadline);
+
+        $logs = $this->processRunner->run(['docker', 'logs', $name], $root, $this->launchTimeout);
+        throw new RuntimeException(
+            'operational-failure: Docker did not publish the application port: '
+            . trim($logs->stderr . "\n" . $logs->stdout),
+        );
+    }
+
+    /** @param non-empty-list<string> $composeCommand */
+    private function composePort(array $composeCommand, string $service, int $port, string $root): int
+    {
+        $deadline = microtime(true) + (float) $this->launchTimeout;
+        do {
+            $result = $this->processRunner->run(
+                [...$composeCommand, 'port', $service, (string) $port],
+                $root,
+                $this->launchTimeout,
+            );
+            $published = self::publishedPort($result->stdout);
+            if ($result->exitCode === 0 && $published !== null) {
+                return $published;
+            }
+            usleep(50_000);
+        } while (microtime(true) < $deadline);
+        throw new RuntimeException('operational-failure: Compose did not publish the application port');
+    }
+
+    /** @psalm-pure */
+    private static function publishedPort(string $output): ?int
+    {
+        if (preg_match('/:(\d+)\s*$/m', trim($output), $matches) !== 1) {
+            return null;
+        }
+        return isset($matches[1]) ? (int) $matches[1] : null;
+    }
+
+    /** @param non-empty-list<string> $command */
+    private function checked(array $command, string $root, int $timeout): ProcessResult
+    {
+        $result = $this->processRunner->run($command, $root, $timeout);
+        if ($result->exitCode !== 0) {
+            $detail = trim($result->stderr . "\n" . $result->stdout);
+            throw new RuntimeException(
+                'operational-failure: ' . implode(' ', $command) . ($detail === '' ? '' : ': ' . $detail),
+            );
+        }
+        return $result;
+    }
+
+    private static function composeManifest(string $root): ?string
+    {
+        foreach (['compose.yml', 'compose.yaml', 'docker-compose.yml', 'docker-compose.yaml'] as $name) {
+            $path = $root . DIRECTORY_SEPARATOR . $name;
+            if (is_file($path)) {
+                return $path;
+            }
+        }
+        return null;
+    }
+
+    /** @param array<string, mixed> $finding */
+    private static function dockerfile(string $root, array $finding): ?string
+    {
+        $relative = is_string($finding['file'] ?? null) ? $finding['file'] : '';
+        $directory = dirname($root . DIRECTORY_SEPARATOR . $relative);
+        $rootPath = realpath($root);
+        while ($rootPath !== false && str_starts_with($directory, $rootPath)) {
+            $candidate = $directory . DIRECTORY_SEPARATOR . 'Dockerfile';
+            if (is_file($candidate)) {
+                return $candidate;
+            }
+            if ($directory === $rootPath) {
+                break;
+            }
+            $directory = dirname($directory);
+        }
+        return null;
+    }
+
+    /**
+     * @param array<string, mixed> $finding
+     * @param array<string, array<string, mixed>> $services
+     */
+    private static function composeService(string $root, array $finding, array $services): string
+    {
+        $file = realpath($root . DIRECTORY_SEPARATOR . (string) ($finding['file'] ?? ''));
+        foreach ($services as $name => $service) {
+            $context = is_array($service['build'] ?? null)
+                && is_string($service['build']['context'] ?? null)
+                ? realpath($service['build']['context'])
+                : false;
+            if ($file !== false && $context !== false && str_starts_with($file, $context . DIRECTORY_SEPARATOR)) {
+                return $name;
+            }
+            /** @var list<array<string, mixed>> $volumes */
+            $volumes = is_array($service['volumes'] ?? null)
+                ? array_values(array_filter($service['volumes'], is_array(...)))
+                : [];
+            foreach ($volumes as $volume) {
+                $source = is_string($volume['source'] ?? null)
+                    ? realpath($volume['source'])
+                    : false;
+                if ($file !== false && $source !== false && str_starts_with($file, $source . DIRECTORY_SEPARATOR)) {
+                    return $name;
+                }
+            }
+        }
+        foreach ($services as $name => $service) {
+            if (self::composeTargetPort($service) !== null) {
+                return $name;
+            }
+        }
+        $first = array_key_first($services);
+        if (!is_string($first)) {
+            throw new RuntimeException('operational-failure: Compose has no selectable service');
+        }
+        return $first;
+    }
+
+    /**
+     * @param array<string, mixed> $service
+     * @psalm-pure
+     */
+    private static function composeTargetPort(array $service): ?int
+    {
+        /** @var list<array<string, mixed>> $ports */
+        $ports = is_array($service['ports'] ?? null)
+            ? array_values(array_filter($service['ports'], is_array(...)))
+            : [];
+        foreach ($ports as $port) {
+            if (is_int($port['target'] ?? null)) {
+                return $port['target'];
+            }
+        }
+        $exposed = is_array($service['expose'] ?? null) ? $service['expose'] : [];
+        $integerPorts = array_filter($exposed, is_int(...));
+        if ($integerPorts !== []) {
+            return array_values($integerPorts)[0];
+        }
+        foreach (array_filter($exposed, is_string(...)) as $port) {
+            if (preg_match('/^\d+$/', $port) === 1) {
+                return (int) $port;
+            }
+        }
+        return null;
+    }
+
+    /** @psalm-pure */
+    private static function phpProjectDockerfile(string $documentRoot): string
+    {
+        $root = $documentRoot === '' ? '/var/www/html' : '/var/www/html/' . $documentRoot;
+        $dockerfile = <<<'DOCKERFILE'
+FROM php:8.3-apache
+RUN apt-get update && apt-get install -y --no-install-recommends git unzip libcurl4-openssl-dev libonig-dev libxml2-dev libzip-dev default-mysql-client && docker-php-ext-install curl mbstring mysqli pdo_mysql xml zip && rm -rf /var/lib/apt/lists/*
+COPY --from=composer:2 /usr/bin/composer /usr/local/bin/composer
+WORKDIR /var/www/html
+COPY . /var/www/html
+RUN if [ -f composer.json ]; then composer install --no-interaction --prefer-dist --no-progress; fi
+RUN a2enmod rewrite headers && sed -ri 's!Listen 80!Listen 8080!g; s!<VirtualHost \*:80>!<VirtualHost *:8080>!g' /etc/apache2/ports.conf /etc/apache2/sites-available/000-default.conf
+RUN sed -ri 's!/var/www/html!__DOCUMENT_ROOT__!g' /etc/apache2/sites-available/000-default.conf && chown -R www-data:www-data /var/www/html
+EXPOSE 8080
+DOCKERFILE;
+        return str_replace('__DOCUMENT_ROOT__', $root, $dockerfile);
+    }
+}
