@@ -53,6 +53,7 @@ original and reproduces the attack again. The source repository is never modifie
 ./vendor/bin/psalm online --repo=. --out=./runs/psalm-online
 ./vendor/bin/psalm online --repo=owner/repository --no-progress
 ./vendor/bin/psalm online --since=72h --limit=20
+./vendor/bin/psalm online --since=1h --limit=100 --satori-sync
 ```
 
 With no `--repo` or `--repos-file`, discovery selects recently updated public PHP repositories through the
@@ -61,7 +62,9 @@ private run directory contains copied checkouts, proof artifacts, patches, and `
 
 The first deterministic operators cover OS command execution (`TaintedShell`), attacker-controlled callable
 execution (`TaintedCallable`), local file inclusion (`TaintedInclude`), and SSRF (`TaintedSSRF`). A fix is marked
-`proven` only after the exploit/fix/restore proof sandwich passes. Use `psalm online --help` for all options.
+`proven` only after the exploit/fix/restore proof sandwich passes. `--satori-sync` creates private Satori issues
+only for findings that have both a reproduced exploit and a proven fix; synchronization is idempotent for a
+repository, revision, evidence fingerprint, and patch. Use `psalm online --help` for all options.
 
 ## Statistics
 

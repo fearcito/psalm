@@ -5,17 +5,24 @@ declare(strict_types=1);
 namespace Psalm\Internal\Online;
 
 use function array_splice;
+use function array_unique;
 use function implode;
 use function is_array;
 use function is_int;
 use function is_string;
 use function ltrim;
+use function min;
 use function preg_match;
+use function preg_match_all;
+use function preg_quote;
+use function preg_replace;
 use function preg_split;
 use function str_contains;
 use function str_replace;
+use function str_starts_with;
 use function strlen;
 use function substr;
+use function trim;
 
 /**
  * @internal
@@ -25,7 +32,12 @@ final class Fixer
 {
     /**
      * @param array<string, mixed> $finding
-     * @return array{operator: string, code: string}|null
+     * @return array{
+     *     operator: string,
+     *     code: string,
+     *     control_callable?: string,
+     *     control_url?: string
+     * }|null
      * @psalm-pure
      */
     public function fix(array $finding, string $code): ?array
@@ -53,21 +65,33 @@ final class Fixer
         }
 
         if ($issue_type === 'TaintedShell') {
-            if (!str_contains($line, $expression) || str_contains($line, 'escapeshellarg')) {
-                return null;
+            if (str_contains($line, $expression) && !str_contains($line, 'escapeshellarg')) {
+                $lines[$index] = str_replace($expression, 'escapeshellarg((string) ' . $expression . ')', $line);
+                return ['operator' => 'shell-argument-escape-v1', 'code' => implode('', $lines)];
             }
-            $lines[$index] = str_replace($expression, 'escapeshellarg((string) ' . $expression . ')', $line);
-            return ['operator' => 'shell-argument-escape-v1', 'code' => implode('', $lines)];
+
+            return self::fixTracedShellArgument($finding, $lines, $index, $expression);
         }
 
         if ($issue_type === 'TaintedInclude') {
+            $sinkExpression = str_contains($line, $expression)
+                ? $expression
+                : (self::includeExpression($line) ?? $expression);
             if (preg_match('/\$(allowedFiles|trustedFiles)\s*=\s*\[/i', $code, $matches) !== 1
                 || !isset($matches[1])
             ) {
-                return null;
+                if (!str_contains($line, $sinkExpression) || str_contains($line, 'basename(')) {
+                    return null;
+                }
+                $lines[$index] = str_replace(
+                    $sinkExpression,
+                    'basename((string) ' . $sinkExpression . ')',
+                    $line,
+                );
+                return ['operator' => 'include-basename-confinement-v1', 'code' => implode('', $lines)];
             }
             $indent = self::indent($line);
-            $guard = $indent . 'if (!in_array((string) ' . $expression . ', $' . $matches[1]
+            $guard = $indent . 'if (!in_array((string) ' . $sinkExpression . ', $' . $matches[1]
                 . ", true)) { http_response_code(400); exit; }\n";
             array_splice($lines, $index, 0, [$guard]);
             return ['operator' => 'include-existing-allowlist-v1', 'code' => implode('', $lines)];
@@ -77,7 +101,27 @@ final class Fixer
             if (preg_match('/\$(allowed(?:Callables|Functions|Handlers))\s*=\s*\[/i', $code, $matches) !== 1
                 || !isset($matches[1])
             ) {
-                return null;
+                if (!str_contains($line, $expression)
+                    || preg_match_all(
+                        '/^\s*function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/m',
+                        $code,
+                        $declarations,
+                    ) < 1
+                    || !isset($declarations[1][0])
+                ) {
+                    return null;
+                }
+                $allowed = array_unique($declarations[1]);
+                $literal = "['" . implode("', '", $allowed) . "']";
+                $indent = self::indent($line);
+                $guard = $indent . 'if (!in_array((string) ' . $expression . ', ' . $literal
+                    . ", true)) { http_response_code(400); exit; }\n";
+                array_splice($lines, $index, 0, [$guard]);
+                return [
+                    'operator' => 'callable-file-declarations-allowlist-v1',
+                    'code' => implode('', $lines),
+                    'control_callable' => $declarations[1][0],
+                ];
             }
             $indent = self::indent($line);
             $guard = $indent . 'if (!in_array((string) ' . $expression . ', $' . $matches[1]
@@ -90,7 +134,57 @@ final class Fixer
             if (preg_match('/\$(allowedHosts|trustedHosts)\s*=\s*\[/i', $code, $matches) !== 1
                 || !isset($matches[1])
             ) {
-                return null;
+                if (preg_match(
+                    '/(\$[A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:\\\\)?curl_init\s*\(([^;]+)\)\s*;/',
+                    $line,
+                    $curl,
+                ) !== 1 || !isset($curl[1], $curl[2])) {
+                    return null;
+                }
+                $suffix = substr((string) ($finding['fingerprint'] ?? 'finding'), 0, 8);
+                $parts = '$_psalmOnlineParts' . $suffix;
+                $host = '$_psalmOnlineHost' . $suffix;
+                $ips = '$_psalmOnlineIps' . $suffix;
+                $port = '$_psalmOnlinePort' . $suffix;
+                $resolve = '$_psalmOnlineResolve' . $suffix;
+                $ip = '$_psalmOnlineIp' . $suffix;
+                $indent = self::indent($line);
+                $url = trim($curl[2]);
+                $guard = $indent . $parts . ' = parse_url((string) ' . $url . ");\n"
+                    . $indent . $host . ' = is_array(' . $parts . ') ? (' . $parts . "['host'] ?? null) : null;\n"
+                    . $indent . 'if (!is_string(' . $host . ') || !in_array(strtolower((string) (' . $parts
+                    . "['scheme'] ?? '')), ['http', 'https'], true)) { http_response_code(400); exit; }\n"
+                    . $indent . $ips . ' = filter_var(' . $host . ', FILTER_VALIDATE_IP) !== false ? [' . $host
+                    . '] : gethostbynamel(' . $host . ");\n"
+                    . $indent . 'if (!is_array(' . $ips . ') || ' . $ips
+                    . " === []) { http_response_code(400); exit; }\n"
+                    . $indent . 'foreach (' . $ips . ' as ' . $ip . ') { if (filter_var(' . $ip
+                    . ', FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) '
+                    . "{ http_response_code(400); exit; } }\n"
+                    . $indent . $port . ' = (int) (' . $parts . "['port'] ?? (strtolower((string) " . $parts
+                    . "['scheme']) === 'https' ? 443 : 80));\n"
+                    . $indent . $resolve . " = [];\n"
+                    . $indent . 'foreach (' . $ips . ' as ' . $ip . ') { ' . $resolve . '[] = ' . $host . " . ':' . "
+                    . $port . " . ':' . (strpos(" . $ip . ", ':') !== false ? '[' . " . $ip . " . ']' : "
+                    . $ip . "); }\n";
+                $pin = $indent . '\\curl_setopt(' . $curl[1] . ', CURLOPT_RESOLVE, ' . $resolve . ");\n";
+                array_splice($lines, $index, 0, [$guard]);
+                array_splice($lines, $index + 2, 0, [$pin]);
+                $fixed = implode('', $lines);
+                $fixed = preg_replace(
+                    '/(curl_setopt\s*\(\s*' . preg_quote($curl[1], '/')
+                    . '\s*,\s*CURLOPT_FOLLOWLOCATION\s*,\s*)true(\s*\))/i',
+                    '$1false$2',
+                    $fixed,
+                );
+                if (!is_string($fixed)) {
+                    return null;
+                }
+                return [
+                    'operator' => 'ssrf-public-address-pinning-v1',
+                    'code' => $fixed,
+                    'control_url' => 'https://example.com/psalm-online-control',
+                ];
             }
             $suffix = substr((string) ($finding['fingerprint'] ?? 'finding'), 0, 8);
             $host = '$_psalmOnlineHost' . $suffix;
@@ -113,5 +207,103 @@ final class Fixer
     {
         $length = strlen($line) - strlen(ltrim($line));
         return substr($line, 0, $length);
+    }
+
+    /** @psalm-pure */
+    private static function includeExpression(string $line): ?string
+    {
+        if (preg_match(
+            '/\b(?:include|include_once|require|require_once)\s*\(?\s*(\$[A-Za-z_][A-Za-z0-9_]*)/',
+            $line,
+            $matches,
+        ) === 1 && isset($matches[1])) {
+            return $matches[1];
+        }
+
+        return null;
+    }
+
+    /**
+     * Escape a request-derived local at the command-construction boundary when Psalm's trace crosses an
+     * intermediate command variable before reaching the shell sink.
+     *
+     * @param array<string, mixed> $finding
+     * @param list<string> $lines
+     * @return array{operator: string, code: string}|null
+     * @psalm-pure
+     */
+    private static function fixTracedShellArgument(
+        array $finding,
+        array $lines,
+        int $sinkIndex,
+        string $expression,
+    ): ?array {
+        $static = $finding['static'] ?? null;
+        $trace = $finding['trace'] ?? null;
+        if (!is_array($static)
+            || !is_string($static['file_name'] ?? null)
+            || !is_array($trace)
+        ) {
+            return null;
+        }
+
+        $sinkFile = $static['file_name'];
+        $taintedVariable = null;
+        foreach ($trace as $node) {
+            if (!is_array($node)
+                || ($node['file_name'] ?? null) !== $sinkFile
+                || !is_string($node['label'] ?? null)
+                || preg_match('/^\$[A-Za-z_][A-Za-z0-9_]*$/', $node['label']) !== 1
+                || str_starts_with($node['label'], '$_')
+                || !is_string($node['snippet'] ?? null)
+                || !str_contains($node['snippet'], $expression)
+            ) {
+                continue;
+            }
+            $taintedVariable = $node['label'];
+            break;
+        }
+        if ($taintedVariable === null) {
+            return null;
+        }
+
+        $constructionIndexes = [];
+        foreach ($trace as $node) {
+            if (!is_array($node)
+                || ($node['file_name'] ?? null) !== $sinkFile
+                || !is_int($node['line_from'] ?? null)
+                || $node['line_from'] < 1
+                || $node['line_from'] > $sinkIndex
+                || !is_string($node['snippet'] ?? null)
+                || !str_contains($node['snippet'], $taintedVariable)
+                || str_contains($node['snippet'], $expression)
+            ) {
+                continue;
+            }
+            $constructionIndexes[] = $node['line_from'] - 1;
+        }
+        $constructionIndexes = array_unique($constructionIndexes);
+        if ($constructionIndexes === []) {
+            return null;
+        }
+
+        $firstIndex = min($constructionIndexes);
+        $safeVariable = '$_psalmOnlineShellArg'
+            . substr((string) ($finding['fingerprint'] ?? 'finding'), 0, 8);
+        foreach ($constructionIndexes as $constructionIndex) {
+            if (!isset($lines[$constructionIndex])) {
+                return null;
+            }
+            $lines[$constructionIndex] = str_replace(
+                $taintedVariable,
+                $safeVariable,
+                $lines[$constructionIndex],
+            );
+        }
+        $guard = self::indent($lines[$firstIndex]) . $safeVariable . ' = escapeshellarg((string) '
+            . $taintedVariable . ");\n";
+        array_splice($lines, $firstIndex, 0, [$guard]);
+
+        return ['operator' => 'shell-traced-argument-escape-v1', 'code' => implode('', $lines)];
     }
 }

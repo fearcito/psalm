@@ -19,10 +19,15 @@ final class ProcessRunner
 {
     /**
      * @param non-empty-list<string> $command
+     * @param array<string, string> $environment
      */
-    public function run(array $command, string $directory, int $timeout): ProcessResult
-    {
-        $running = $this->start($command, $directory);
+    public function run(
+        array $command,
+        string $directory,
+        int $timeout,
+        array $environment = [],
+    ): ProcessResult {
+        $running = $this->start($command, $directory, $environment);
 
         try {
             return $running->join(new TimeoutCancellation($timeout));
@@ -33,11 +38,15 @@ final class ProcessRunner
 
     /**
      * @param non-empty-list<string> $command
+     * @param array<string, string> $environment
      */
-    public function start(array $command, string $directory): ManagedProcess
-    {
+    public function start(
+        array $command,
+        string $directory,
+        array $environment = [],
+    ): ManagedProcess {
         try {
-            $process = ProcessGroup::start($command, $directory);
+            $process = ProcessGroup::start($command, $directory, $environment);
         } catch (ProcessException $e) {
             throw new RuntimeException('Could not start ' . implode(' ', $command) . ': ' . $e->getMessage(), 0, $e);
         }

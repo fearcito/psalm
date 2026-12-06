@@ -77,7 +77,8 @@ vendor/bin/psalm --no-progress --output-format=compact src/Foo.php src/Bar.php
   `--explain` says).
 - `vendor/bin/psalm online --repo=PATH` makes a private checkout, dynamically verifies supported exploitable
   `TaintedShell`, `TaintedCallable`, `TaintedInclude`, and `TaintedSSRF` paths, and emits only patches that pass an
-  exploit/fix/restore proof sandwich. Its stdout is `psalm-online/v1` JSON; see [references/cli.md](references/cli.md).
+  exploit/fix/restore proof sandwich. `--satori-sync` publishes only findings with both a reproduced exploit and
+  a proven fix. Its stdout is `psalm-online/v1` JSON; see [references/cli.md](references/cli.md).
 - After changing `psalm.xml`, stubs or `composer.json`, add `--no-cache` once.
 - Other output formats (`count`, `json-summary`, `by-issue-level`), cache and threads, `--stats`,
   `--show-info`, `--find-references-to`: [references/cli.md](references/cli.md).

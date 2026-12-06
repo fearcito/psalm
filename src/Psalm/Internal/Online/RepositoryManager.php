@@ -19,11 +19,12 @@ use function array_values;
 use function assert;
 use function basename;
 use function copy;
-use function date;
+use function count;
 use function dirname;
 use function file;
 use function file_exists;
 use function getcwd;
+use function gmdate;
 use function hash;
 use function is_array;
 use function is_dir;
@@ -31,6 +32,7 @@ use function is_file;
 use function is_link;
 use function is_string;
 use function json_decode;
+use function min;
 use function mkdir;
 use function preg_match;
 use function preg_replace;
@@ -120,51 +122,74 @@ final class RepositoryManager
         return $destination;
     }
 
+    public function revision(string $checkout): ?string
+    {
+        if (!is_dir($checkout . DIRECTORY_SEPARATOR . '.git')) {
+            return null;
+        }
+        $result = $this->processRunner->run(['git', 'rev-parse', 'HEAD'], $checkout, 30);
+        $revision = trim($result->stdout);
+        if ($result->exitCode !== 0 || preg_match('/^[0-9a-f]{40}$/', $revision) !== 1) {
+            return null;
+        }
+
+        return $revision;
+    }
+
     /**
      * @return list<string>
      */
     private function discover(string $since, int $limit): array
     {
         $seconds = self::duration($since);
-        $date = date('Y-m-d', time() - $seconds);
-        $result = $this->processRunner->run(
-            [
-                'gh',
-                'api',
-                '-X',
-                'GET',
-                'search/repositories',
-                '-f',
-                'q=language:PHP pushed:>=' . $date . ' fork:false archived:false',
-                '-f',
-                'sort=updated',
-                '-f',
-                'order=desc',
-                '-f',
-                'per_page=' . $limit,
-            ],
-            getcwd() ?: '.',
-            60,
-        );
-        if ($result->exitCode !== 0) {
-            throw new RuntimeException('GitHub discovery failed: ' . trim($result->stderr));
-        }
-
-        /** @var mixed $decoded */
-        $decoded = json_decode($result->stdout, true, 512, JSON_THROW_ON_ERROR);
-        if (!is_array($decoded) || !is_array($decoded['items'] ?? null)) {
-            throw new RuntimeException('GitHub discovery returned an unexpected response');
-        }
-
+        $cutoff = gmdate('Y-m-d\TH:i:s\Z', time() - $seconds);
         $repositories = [];
-        $items = array_filter($decoded['items'], is_array(...));
-        foreach ($items as $item) {
-            if (is_string($item['full_name'] ?? null)) {
-                $repositories[] = $item['full_name'];
+        $page = 1;
+        $per_page = min(100, $limit);
+        while (count($repositories) < $limit && $page <= 10) {
+            $result = $this->processRunner->run(
+                [
+                    'gh',
+                    'api',
+                    '-X',
+                    'GET',
+                    'search/repositories',
+                    '-f',
+                    'q=language:PHP pushed:>=' . $cutoff . ' fork:false archived:false',
+                    '-f',
+                    'sort=updated',
+                    '-f',
+                    'order=desc',
+                    '-f',
+                    'per_page=' . $per_page,
+                    '-f',
+                    'page=' . $page,
+                ],
+                getcwd() ?: '.',
+                60,
+            );
+            if ($result->exitCode !== 0) {
+                throw new RuntimeException('GitHub discovery failed: ' . trim($result->stderr));
             }
+
+            /** @var mixed $decoded */
+            $decoded = json_decode($result->stdout, true, 512, JSON_THROW_ON_ERROR);
+            if (!is_array($decoded) || !is_array($decoded['items'] ?? null)) {
+                throw new RuntimeException('GitHub discovery returned an unexpected response');
+            }
+            $items = array_filter($decoded['items'], is_array(...));
+            if ($items === []) {
+                break;
+            }
+            foreach ($items as $item) {
+                if (is_string($item['full_name'] ?? null)) {
+                    $repositories[] = $item['full_name'];
+                }
+            }
+            $page++;
         }
 
-        return $repositories;
+        return array_slice($repositories, 0, $limit);
     }
 
     private function copyDirectory(string $source, string $destination, string $outputRoot): void

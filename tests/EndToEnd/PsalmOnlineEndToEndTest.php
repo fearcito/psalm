@@ -5,15 +5,23 @@ declare(strict_types=1);
 namespace Psalm\Tests\EndToEnd;
 
 use PHPUnit\Framework\TestCase;
+use Psalm\Internal\Online\Options;
+use Psalm\Internal\Online\ProcessRunner;
+use Psalm\Internal\Online\SatoriSynchronizer;
 use Symfony\Component\Filesystem\Filesystem;
 
 use function array_column;
+use function array_unique;
 use function bin2hex;
+use function chmod;
 use function dirname;
+use function file_put_contents;
 use function hash_file;
 use function json_decode;
 use function random_bytes;
 use function sort;
+use function str_repeat;
+use function str_replace;
 use function sys_get_temp_dir;
 
 use const DIRECTORY_SEPARATOR;
@@ -32,7 +40,7 @@ final class PsalmOnlineEndToEndTest extends TestCase
         $output = $source . DIRECTORY_SEPARATOR . 'runs' . DIRECTORY_SEPARATOR . 'psalm-online';
         $filesystem = new Filesystem();
         $filesystem->mirror($fixture, $source);
-        $files = ['callable.php', 'include.php', 'shell.php', 'ssrf.php'];
+        $files = ['callable.php', 'include.php', 'shell.php', 'shell-traced.php', 'ssrf.php'];
         $originalHashes = [];
         foreach ($files as $file) {
             $originalHashes[$file] = hash_file('sha256', $source . DIRECTORY_SEPARATOR . $file);
@@ -59,14 +67,14 @@ final class PsalmOnlineEndToEndTest extends TestCase
             self::assertIsArray($decoded);
             self::assertSame('psalm-online/v1', $decoded['schema'] ?? null);
             self::assertSame('completed', $decoded['status'] ?? null);
-            self::assertSame(4, $decoded['summary']['static_findings'] ?? null);
-            self::assertSame(4, $decoded['summary']['exploited'] ?? null);
-            self::assertSame(4, $decoded['summary']['proven_fixes'] ?? null);
+            self::assertSame(5, $decoded['summary']['static_findings'] ?? null);
+            self::assertSame(5, $decoded['summary']['exploited'] ?? null);
+            self::assertSame(5, $decoded['summary']['proven_fixes'] ?? null);
             self::assertSame([], $decoded['repository_errors'] ?? null);
 
             $findings = $decoded['findings'] ?? null;
             self::assertIsArray($findings);
-            $families = array_column($findings, 'family');
+            $families = array_unique(array_column($findings, 'family'));
             sort($families);
             self::assertSame([
                 'code-execution',
@@ -92,6 +100,78 @@ final class PsalmOnlineEndToEndTest extends TestCase
                 self::assertSame($hash, hash_file('sha256', $source . DIRECTORY_SEPARATOR . $file));
             }
             self::assertSame('', $process->getErrorOutput());
+        } finally {
+            $filesystem->remove($workspace);
+        }
+    }
+
+    public function testOnlineSynchronizesVerifiedFindingsToSatori(): void
+    {
+        $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnlineSync-' . bin2hex(random_bytes(8));
+        $filesystem = new Filesystem();
+        $filesystem->mkdir($workspace);
+        $cli = $workspace . DIRECTORY_SEPARATOR . 'satori-v2';
+        $synced = $workspace . DIRECTORY_SEPARATOR . 'synced';
+        $confirmed = $workspace . DIRECTORY_SEPARATOR . 'confirmed';
+        $script = <<<'SH'
+#!/bin/sh
+set -eu
+case " $* " in
+  *" issue psalm-issue status TP "*)
+    : > "__CONFIRMED__"
+    ;;
+  *" issues psalm-report "*)
+    STATUS=OPEN
+    if [ -f "__CONFIRMED__" ]; then STATUS=TP; fi
+    printf '{"items":[{"id":"psalm-issue","status":"%s","source":"TOOL","exploitability":"EXPLOITABLE","repository":"acme/app"}]}\n' "$STATUS"
+    ;;
+  *" reports search "*)
+    if [ -f "__SYNCED__" ]; then
+      printf '%s\n' '{"items":[{"id":"psalm-report"}]}'
+    else
+      printf '%s\n' 'No reports found.'
+    fi
+    ;;
+  *" local "*)
+    : > "__SYNCED__"
+    printf '%s\n' '{"id":"psalm-report"}'
+    ;;
+  *)
+    printf 'unexpected command: %s\n' "$*" >&2
+    exit 2
+    ;;
+esac
+SH;
+        $script = str_replace(['__SYNCED__', '__CONFIRMED__'], [$synced, $confirmed], $script);
+        file_put_contents($cli, $script);
+        chmod($cli, 0700);
+
+        try {
+            $options = Options::parse([
+                'psalm',
+                'online',
+                '--satori-sync',
+                '--satori-cli=' . $cli,
+                '--no-progress',
+            ]);
+            $finding = [
+                'fingerprint' => 'psalm-fingerprint',
+                'repository' => 'https://github.com/acme/app.git',
+                'revision' => str_repeat('a', 40),
+                'verification' => ['exploited' => true],
+                'fix' => ['proven' => true, 'patch' => "--- a/a.php\n+++ b/a.php\n"],
+            ];
+            $result = (new SatoriSynchronizer(new ProcessRunner()))->synchronize(
+                ['findings' => [$finding]],
+                $workspace,
+                $options,
+            );
+
+            self::assertSame('synchronized', $result[0]['status'] ?? null);
+            self::assertSame('psalm-report', $result[0]['execution_id'] ?? null);
+            self::assertSame(['psalm-issue'], $result[0]['issue_ids'] ?? null);
+            self::assertFileExists($synced);
+            self::assertFileExists($confirmed);
         } finally {
             $filesystem->remove($workspace);
         }

@@ -6,6 +6,7 @@ namespace Psalm\Internal\Mcp;
 
 use Amp\Process\Process;
 
+use function array_replace;
 use function function_exists;
 use function getenv;
 use function posix_kill;
@@ -40,11 +41,19 @@ final class ProcessGroup
 
     /**
      * @param list<string> $command
+     * @param array<string, string> $environment
      * @psalm-taint-sink shell $command
      */
-    public static function start(array $command, ?string $directory = null): Process
-    {
-        return Process::start($command, $directory, [...getenv(), self::ENV => '1']);
+    public static function start(
+        array $command,
+        ?string $directory = null,
+        array $environment = [],
+    ): Process {
+        return Process::start(
+            $command,
+            $directory,
+            array_replace([...getenv(), self::ENV => '1'], $environment),
+        );
     }
 
     public static function kill(Process $process): void

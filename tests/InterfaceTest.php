@@ -86,6 +86,23 @@ final class InterfaceTest extends TestCase
         $this->assertSame([5, 6, 17], $lines);
     }
 
+    public function testMissingIntersectionClassDoesNotCrashInterfacePropertyFetch(): void
+    {
+        $this->project_analyzer->getConfig()->throw_exception = false;
+        $file_path = self::$src_dir_path . 'somefile.php';
+
+        $this->addFile(
+            $file_path,
+            '<?php
+                function inspect(Throwable&MissingDependency $error): bool {
+                    return isset($error->errorInfo[1]);
+                }',
+        );
+        $this->analyzeFile($file_path, new Context());
+
+        $this->assertNotEmpty(IssueBuffer::getIssuesDataForFile($file_path));
+    }
+
     /**
      * @psalm-pure
      */

@@ -31,6 +31,9 @@ final class Options
         public readonly int $scanTimeout,
         public readonly int $verifyTimeout,
         public readonly bool $fix,
+        public readonly bool $satoriSync,
+        public readonly string $satoriCli,
+        public readonly ?string $satoriProfile,
         public readonly bool $progress,
         public readonly bool $help,
     ) {
@@ -54,6 +57,9 @@ final class Options
         $scan_timeout = 300;
         $verify_timeout = 30;
         $fix = true;
+        $satori_sync = false;
+        $satori_cli = 'satori-v2';
+        $satori_profile = null;
         $progress = true;
         $help = false;
 
@@ -96,6 +102,18 @@ final class Options
                     $fix = false;
                     break;
 
+                case '--satori-sync':
+                    $satori_sync = true;
+                    break;
+
+                case '--satori-cli':
+                    $satori_cli = self::value($name, $inline, $arguments);
+                    break;
+
+                case '--satori-profile':
+                    $satori_profile = self::value($name, $inline, $arguments);
+                    break;
+
                 case '--no-progress':
                     $progress = false;
                     break;
@@ -127,6 +145,9 @@ final class Options
             $scan_timeout,
             $verify_timeout,
             $fix,
+            $satori_sync,
+            $satori_cli,
+            $satori_profile,
             $progress,
             $help,
         );

@@ -11,6 +11,7 @@ use Psalm\Internal\Online\Fixer;
 use Psalm\Internal\Online\Options;
 use Psalm\Internal\Online\ProcessRunner;
 use Psalm\Internal\Online\RepositoryManager;
+use Psalm\Internal\Online\SatoriSynchronizer;
 use Psalm\Internal\Online\Scanner;
 use Psalm\Internal\Online\Verifier;
 use RuntimeException;
@@ -31,6 +32,7 @@ use function file_put_contents;
 use function fwrite;
 use function gmdate;
 use function hash;
+use function is_array;
 use function is_file;
 use function is_string;
 use function json_encode;
@@ -107,6 +109,7 @@ final class Online
                         $checkouts,
                         $options->outputDirectory,
                     );
+                    $revision = $repositoryManager->revision($checkout);
                     self::progress($options, 'scanning ' . $target);
                     foreach ($scanner->scan($checkout) as $finding) {
                         $findings[] = self::processFinding(
@@ -114,6 +117,7 @@ final class Online
                             $checkout,
                             $artifacts,
                             $finding,
+                            $revision,
                             $verifier,
                             $fixer,
                             $processRunner,
@@ -127,6 +131,14 @@ final class Online
             }
 
             $document = self::document($runDirectory, $targets, $findings, $repositoryErrors);
+            if ($options->satoriSync) {
+                self::progress($options, 'synchronizing verified findings to Satori');
+                $document['satori'] = (new SatoriSynchronizer($processRunner))->synchronize(
+                    $document,
+                    $runDirectory,
+                    $options,
+                );
+            }
             $json = json_encode($document, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR) . PHP_EOL;
             if (file_put_contents($runDirectory . DIRECTORY_SEPARATOR . 'run.json', $json) === false) {
                 throw new RuntimeException('Could not write the durable run report');
@@ -152,12 +164,16 @@ final class Online
         string $checkout,
         string $artifacts,
         array $finding,
+        ?string $revision,
         Verifier $verifier,
         Fixer $fixer,
         ProcessRunner $processRunner,
         Options $options,
     ): array {
         $finding['repository'] = $repository;
+        if ($revision !== null) {
+            $finding['revision'] = $revision;
+        }
         $fingerprint = (string) ($finding['fingerprint'] ?? hash('sha256', $repository));
         $findingArtifacts = $artifacts . DIRECTORY_SEPARATOR . $fingerprint;
         RepositoryManager::makeDirectory($findingArtifacts);
@@ -167,6 +183,25 @@ final class Online
             $original = file_get_contents($file);
             if (!is_string($original)) {
                 throw new RuntimeException('Could not read finding source file');
+            }
+
+            if (($finding['verification_supported'] ?? true) !== true) {
+                $reason = is_string($finding['verification_limit_reason'] ?? null)
+                    ? $finding['verification_limit_reason']
+                    : 'verification-not-supported';
+                $finding['verification'] = [
+                    'exploited' => false,
+                    'causal_effect_observed' => false,
+                    'benign_control_passed' => false,
+                    'supported' => false,
+                    'reason' => $reason,
+                ];
+                $finding['fix'] = [
+                    'available' => false,
+                    'proven' => false,
+                    'reason' => $reason,
+                ];
+                return self::persistFinding($findingArtifacts, $finding);
             }
 
             $family = is_string($finding['family'] ?? null) ? $finding['family'] : 'finding';
@@ -205,10 +240,23 @@ final class Online
                 return self::persistFinding($findingArtifacts, $finding);
             }
 
-            $fixedProof = $verifier->verify($finding, $checkout, $findingArtifacts . '/fixed');
+            $verificationFinding = $finding;
+            if (is_string($candidate['control_callable'] ?? null)
+                && is_array($verificationFinding['input'] ?? null)
+            ) {
+                $verificationFinding['input']['control_callable'] = $candidate['control_callable'];
+            }
+            if (is_string($candidate['control_url'] ?? null)
+                && is_array($verificationFinding['input'] ?? null)
+            ) {
+                $verificationFinding['input']['control_url'] = $candidate['control_url'];
+            }
+            $fixedProof = $verifier->verify($verificationFinding, $checkout, $findingArtifacts . '/fixed');
             if (file_put_contents($file, $original) === false) {
                 throw new RuntimeException('Could not restore vulnerable source for the proof sandwich');
             }
+            // Reproduce the exact original finding after restoring the source. Candidate-specific
+            // controls are useful for proving the patch, but must not change the baseline evidence.
             $restoredProof = $verifier->verify($finding, $checkout, $findingArtifacts . '/restored');
             $proven = $fixedProof['exploited'] === false
                 && $fixedProof['causal_effect_observed'] === false
@@ -374,6 +422,9 @@ Options:
   --scan-timeout=SECONDS   Timeout for each static scan (default: 300)
   --verify-timeout=SECONDS Timeout for each runtime action (default: 30)
   --no-fix                 Verify findings without synthesizing fixes
+  --satori-sync            Create private Satori issues for verified exploits
+  --satori-cli=COMMAND     Satori CLI executable (default: satori-v2)
+  --satori-profile=NAME    Satori credential profile (default: CLI/default environment)
   --no-progress            Emit only the final psalm-online/v1 JSON document
   -h, --help               Show this help
 

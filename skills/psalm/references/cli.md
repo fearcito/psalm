@@ -14,7 +14,8 @@ execution, attacker-controlled callable execution, local file inclusion, and SSR
 
 Use repeated `--repo`, `--repos-file`, or GitHub discovery with `--since=72h --limit=20`. `--out` selects the
 durable private artifact root; `--no-fix` only verifies; `--no-progress` keeps stderr empty. Stdout and `run.json`
-use the `psalm-online/v1` schema. The supplied repository is not modified.
+use the `psalm-online/v1` schema. `--satori-sync` idempotently publishes only locally reproduced findings whose
+fix also passed the full proof sandwich. The supplied repository is not modified.
 
 ## Output formats
 
