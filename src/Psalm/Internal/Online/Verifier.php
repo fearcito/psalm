@@ -34,24 +34,30 @@ use function filesize;
 use function hash;
 use function http_build_query;
 use function implode;
+use function intdiv;
 use function is_array;
 use function is_int;
 use function is_string;
 use function json_encode;
 use function ltrim;
+use function max;
 use function microtime;
 use function preg_match;
 use function preg_split;
 use function random_bytes;
 use function rawurlencode;
 use function realpath;
+use function rtrim;
 use function str_contains;
 use function str_ends_with;
 use function str_replace;
 use function str_starts_with;
 use function strlen;
+use function strpos;
 use function strrev;
+use function strrpos;
 use function substr;
+use function token_get_all;
 use function trim;
 use function unlink;
 
@@ -59,8 +65,18 @@ use const DIRECTORY_SEPARATOR;
 use const JSON_THROW_ON_ERROR;
 use const JSON_UNESCAPED_SLASHES;
 use const PHP_QUERY_RFC3986;
+use const T_INLINE_HTML;
+use const T_OPEN_TAG;
+use const T_OPEN_TAG_WITH_ECHO;
 
-/** @internal */
+/**
+ * @internal
+ * @psalm-type Attempt = array{
+ *     attack: array<string, string>,
+ *     replay: array<string, string>|null,
+ *     control: array<string, string>
+ * }
+ */
 final class Verifier
 {
     private const MAX_RAW_RESPONSE_BYTES = 8_000;
@@ -88,6 +104,7 @@ final class Verifier
      *     control_parameters: array<string, string>,
      *     attack_response_sha256: string,
      *     control_response_sha256: string,
+     *     reflection: array{parameters: array<string, string>, evidence: ?string, response_sha256: string}|null,
      *     proof: array{
      *         command: string,
      *         command_redacted: false,
@@ -142,7 +159,7 @@ final class Verifier
             $stack = $this->stackLauncher->launch($root, $proofDirectory, $callbackRouter, $finding);
             try {
                 $this->awaitServer($stack->port);
-                [$attacks, $control] = $this->payloads(
+                $attempts = $this->payloads(
                     $family,
                     $input,
                     $nonce,
@@ -155,8 +172,8 @@ final class Verifier
                 );
                 [$method, $path, $routeResolution] = $this->requestTarget($stack, $entrypoint, $probe, $input);
 
-                [$attack, $attempts, $attackResponse, $attackSinkReached, $effectObserved, $effectDetail]
-                    = $this->attack($stack->port, $method, $path, $attacks, $input, $family, [
+                [$attempt, $attackIndex, $attackResponse, $attackSinkReached, $effectObserved, $effectDetail]
+                    = $this->attack($stack->port, $method, $path, $attempts, $input, $family, [
                         'sink' => $sinkMarker,
                         'canary' => $canary,
                         'callback' => $callbackLog,
@@ -166,18 +183,33 @@ final class Verifier
 
                 [$controlResponse, $controlSinkReached, $controlEffectObserved, $controlPassed]
                     = $this->verifyControl(
-                    $stack->port,
-                    $method,
-                    $path,
-                    $control,
-                    $input,
-                    $family,
-                    $canary,
-                    $callbackLog,
-                    $nonce,
-                    $sinkMarker,
-                    $attackMarkerSize,
-                );
+                        $stack->port,
+                        $method,
+                        $path,
+                        $attempt['control'],
+                        $input,
+                        $family,
+                        $canary,
+                        $callbackLog,
+                        $nonce,
+                        $sinkMarker,
+                        $attackMarkerSize,
+                    );
+
+                $attack = $attempt['attack'];
+                $replay = $attempt['replay'];
+                $reflection = $attackSinkReached && $effectObserved && $controlPassed && $replay !== null
+                    ? $this->reflect(
+                        $stack->port,
+                        $method,
+                        $path,
+                        $replay,
+                        $input,
+                        $family,
+                        $effectDetail,
+                        $controlResponse,
+                    )
+                    : null;
 
                 $proofCommand = self::reproductionCommand(
                     $stack->port,
@@ -187,6 +219,20 @@ final class Verifier
                     $input,
                     $this->timeout,
                 );
+                if ($reflection !== null && $reflection['evidence'] !== null) {
+                    $proofCommand = "# 1. Oracle: the injection leaves a nonce-bound artifact in the sandbox\n"
+                        . $proofCommand
+                        . "\n# 2. Reflection: the same injection, with its output in the HTTP response\n"
+                        . self::reproductionCommand(
+                            $stack->port,
+                            $method,
+                            $path,
+                            $reflection['parameters'],
+                            $input,
+                            $this->timeout,
+                            false,
+                        );
+                }
                 $proofTranscript = self::proofTranscript(
                     $family,
                     $file,
@@ -198,6 +244,7 @@ final class Verifier
                     $controlEffectObserved,
                     $effectDetail,
                     self::evidencePath($family, $callbackLog, $containerCanary),
+                    $reflection,
                 );
 
                 $verification = [
@@ -211,10 +258,15 @@ final class Verifier
                     'endpoint' => $path,
                     'route_resolution' => $routeResolution,
                     'attack_parameters' => $attack,
-                    'attack_attempts' => $attempts,
-                    'control_parameters' => $control,
+                    'attack_attempts' => $attackIndex + 1,
+                    'control_parameters' => $attempt['control'],
                     'attack_response_sha256' => hash('sha256', $attackResponse),
                     'control_response_sha256' => hash('sha256', $controlResponse),
+                    'reflection' => $reflection === null ? null : [
+                        'parameters' => $reflection['parameters'],
+                        'evidence' => $reflection['evidence'],
+                        'response_sha256' => hash('sha256', $reflection['response']),
+                    ],
                     'proof' => [
                         'command' => $proofCommand,
                         'command_redacted' => false,
@@ -342,29 +394,27 @@ final class Verifier
 
     /**
      * Send the attacks in turn until one produces the family's effect, starting each from a clean marker, canary
-     * and callback log. Without an effect, the result is the last attack's.
+     * and callback log. Without an effect, the result is the last attempt's. The second element is its index.
      *
-     * @param non-empty-list<array<string, string>> $attacks
+     * @param non-empty-list<Attempt> $attempts
      * @param array<string, mixed> $input
      * @param array{sink: string, canary: string, callback: string, nonce: string} $oracle
-     * @return array{array<string, string>, int, string, bool, bool, ?string}
+     * @return array{Attempt, int, string, bool, bool, ?string}
      */
     private function attack(
         int $port,
         string $method,
         string $path,
-        array $attacks,
+        array $attempts,
         array $input,
         string $family,
         array $oracle,
     ): array {
-        $attempt = 0;
-        foreach ($attacks as $attack) {
-            $attempt++;
+        foreach ($attempts as $index => $attempt) {
             self::unlinkIfExists($oracle['sink']);
             self::unlinkIfExists($oracle['canary']);
             self::unlinkIfExists($oracle['callback']);
-            $response = $this->request($port, $method, $path, $attack, $input);
+            $response = $this->request($port, $method, $path, $attempt['attack'], $input);
             $sinkReached = $this->awaitFile($oracle['sink']);
             [$effectObserved, $effectDetail] = $this->observeEffect(
                 $family,
@@ -378,7 +428,51 @@ final class Verifier
             }
         }
 
-        return [$attack, $attempt, $response, $sinkReached, $effectObserved, $effectDetail];
+        return [$attempt, $index, $response, $sinkReached, $effectObserved, $effectDetail];
+    }
+
+    /**
+     * Send the winning injection again in a form that prints its effect instead of writing the artifact: `id` to
+     * standard output, or the include of `/etc/passwd`. The evidence counts only if the control response lacks it.
+     *
+     * @param array<string, string> $replay
+     * @param array<string, mixed> $input
+     * @return array{parameters: array<string, string>, evidence: ?string, response: string}
+     */
+    private function reflect(
+        int $port,
+        string $method,
+        string $path,
+        array $replay,
+        array $input,
+        string $family,
+        ?string $effectDetail,
+        string $controlResponse,
+    ): array {
+        $response = $this->request($port, $method, $path, $replay, $input);
+        $evidence = self::reflectedEvidence($family, $response, $effectDetail);
+        if ($evidence !== null && str_contains($controlResponse, $evidence)) {
+            $evidence = null;
+        }
+
+        return ['parameters' => $replay, 'evidence' => $evidence, 'response' => $response];
+    }
+
+    /** @psalm-pure */
+    private static function reflectedEvidence(string $family, string $response, ?string $effectDetail): ?string
+    {
+        if ($family === 'os-command-execution') {
+            return $effectDetail !== null && str_contains($response, $effectDetail) ? $effectDetail : null;
+        }
+        if ($family === 'local-file-inclusion'
+            // The page may print markup before the included file on the same line.
+            && preg_match('/root:[^:\r\n]*:0:0:[^:\r\n]*:[^:\r\n]*:[^:\r\n<]*/', $response, $matches) === 1
+            && isset($matches[0])
+        ) {
+            return $matches[0];
+        }
+
+        return null;
     }
 
     /**
@@ -420,8 +514,11 @@ final class Verifier
     }
 
     /**
+     * The attacks in the order they are tried, each with the request that replays it with a visible effect (if
+     * any) and the benign control that takes the same form.
+     *
      * @param array<string, mixed> $input
-     * @return array{non-empty-list<array<string, string>>, array<string, string>}
+     * @return non-empty-list<Attempt>
      */
     private function payloads(
         string $family,
@@ -441,55 +538,68 @@ final class Verifier
         if ($family === 'os-command-execution') {
             // The common command separators, in the forms filters let through most often; the canary path is
             // verifier-generated and needs no quoting.
-            $attacks = array_map(
-                static fn(string $value): array => [$key => self::encodeInput($input, $value)],
-                [
-                    'hello;id > ' . self::shellQuote($canary) . ';#',
-                    'hello|id>' . $canary,
-                    'hello||id>' . $canary,
-                    "hello\nid>" . $canary,
-                    'hello&id>' . $canary,
-                    '$(id>' . $canary . ')',
-                    '`id>' . $canary . '`',
-                ],
-            );
-            $control = [$key => self::encodeInput($input, 'hello')];
-        } else {
-            [$attack, $control] = $this->singlePayload(
-                $family,
+            $forms = ['hello;%s;#', 'hello|%s', 'hello||%s', "hello\n%s", 'hello&%s', '$(%s)', '`%s`'];
+            $attempts = [];
+            foreach ($forms as $index => $form) {
+                $write = $index === 0 ? 'id > ' . self::shellQuote($canary) : 'id>' . $canary;
+                $attempts[] = [
+                    'attack' => [$key => self::encodeInput($input, str_replace('%s', $write, $form))],
+                    'replay' => [$key => self::encodeInput($input, str_replace('%s', 'id', $form))],
+                    'control' => [$key => self::encodeInput($input, 'hello')],
+                ];
+            }
+        } elseif ($family === 'local-file-inclusion') {
+            $attempts = $this->includePayloads(
                 $input,
                 $key,
                 $nonce,
                 $canary,
                 $proofDirectory,
                 $containerProofDirectory,
+            );
+        } else {
+            [$attack, $control] = self::singlePayload(
+                $family,
+                $input,
+                $key,
+                $nonce,
                 $callbackBaseUrl,
                 $controlUrl,
                 $callableName,
             );
-            $attacks = [$attack];
+            $attempts = [['attack' => $attack, 'replay' => null, 'control' => $control]];
+        }
+        // Without an effect, the last attempt's control decides whether the benign request still works. When
+        // checking a fix, that is the form that reproduced the finding on the original code.
+        $reproduced = is_int($input['reproduced_attempt'] ?? null) ? $input['reproduced_attempt'] : null;
+        if ($reproduced !== null && isset($attempts[$reproduced])) {
+            $last = $attempts[$reproduced];
+            unset($attempts[$reproduced]);
+            $attempts = [...$attempts, $last];
         }
         /** @var array<string, string> $companions */
         $companions = is_array($input['companion_parameters'] ?? null) ? $input['companion_parameters'] : [];
 
-        return [
-            array_map(static fn(array $attack): array => $attack + $companions, $attacks),
-            $control + $companions,
-        ];
+        return array_map(
+            static fn(array $attempt): array => [
+                'attack' => $attempt['attack'] + $companions,
+                'replay' => $attempt['replay'] === null ? null : $attempt['replay'] + $companions,
+                'control' => $attempt['control'] + $companions,
+            ],
+            $attempts,
+        );
     }
 
     /**
      * @param array<string, mixed> $input
      * @return array{array<string, string>, array<string, string>}
+     * @psalm-pure
      */
-    private function singlePayload(
+    private static function singlePayload(
         string $family,
         array $input,
         string $key,
         string $nonce,
-        string $canary,
-        string $proofDirectory,
-        string $containerProofDirectory,
         string $callbackBaseUrl,
         string $controlUrl,
         string $callableName,
@@ -505,14 +615,6 @@ final class Verifier
                 ],
                 [$key => self::encodeInput($input, $controlCallable), 'argument' => 'hello'],
             ],
-            'local-file-inclusion' => $this->includePayloads(
-                $input,
-                $key,
-                $nonce,
-                $canary,
-                $proofDirectory,
-                $containerProofDirectory,
-            ),
             'server-side-request-forgery' => [
                     [$key => self::encodeInput(
                         $input,
@@ -528,8 +630,11 @@ final class Verifier
     }
 
     /**
+     * The payload file by absolute path and as a `file://` URL, which also passes checks that look for "file". Each
+     * replay includes `/etc/passwd` the same way, unless the sink appends a suffix.
+     *
      * @param array<string, mixed> $input
-     * @return array{array<string, string>, array<string, string>}
+     * @return non-empty-list<Attempt>
      */
     private function includePayloads(
         array $input,
@@ -557,7 +662,23 @@ final class Verifier
             ? substr($controlFile, 0, -strlen($suffix))
             : $controlFile;
 
-        return [[$key => self::encodeInput($input, $attack)], [$key => self::encodeInput($input, $control)]];
+        $replay = static fn(string $path): ?array => $suffix === ''
+            ? [$key => self::encodeInput($input, $path)]
+            : null;
+
+        return [
+            [
+                'attack' => [$key => self::encodeInput($input, $attack)],
+                'replay' => $replay('/etc/passwd'),
+                'control' => [$key => self::encodeInput($input, $control)],
+            ],
+            [
+                'attack' => [$key => self::encodeInput($input, 'file://' . $attack)],
+                'replay' => $replay('file:///etc/passwd'),
+                // An absolute file:// URL for a file that exists and is harmless to include.
+                'control' => [$key => self::encodeInput($input, 'file:///dev/null')],
+            ],
+        ];
     }
 
     /**
@@ -608,15 +729,14 @@ final class Verifier
         array $parameters,
         array $input,
         int $timeout,
+        bool $defineHost = true,
     ): string {
         $url = 'http://${TARGET_HOST}:' . $port . $path;
-        $parts = [
-            'TARGET_HOST="${TARGET_HOST:-127.0.0.1}";',
-            'curl -sS --globoff --max-time ' . $timeout,
-            '--request ' . $method,
-            '--include',
-            '--url "' . $url . '"',
-        ];
+        $parts = $defineHost ? ['TARGET_HOST="${TARGET_HOST:-127.0.0.1}";'] : [];
+        $parts[] = 'curl -sS --globoff --max-time ' . $timeout;
+        $parts[] = '--request ' . $method;
+        $parts[] = '--include';
+        $parts[] = '--url "' . $url . '"';
         $cookies = is_array($input['required_cookies'] ?? null) ? $input['required_cookies'] : [];
         if ($cookies !== []) {
             $parts[] = '--header ' . self::shellQuote('Cookie: ' . implode('; ', array_map(
@@ -643,6 +763,7 @@ final class Verifier
      * make it explicit which bytes came from the application and which were read by the verifier
      * from the nonce-bound artifact; neither is rewritten into a synthetic application response.
      *
+     * @param array{parameters: array<string, string>, evidence: ?string, response: string}|null $reflection
      * @psalm-pure
      */
     private static function proofTranscript(
@@ -656,11 +777,9 @@ final class Verifier
         bool $controlEffectObserved,
         ?string $effectDetail,
         string $evidencePath,
+        ?array $reflection,
     ): string {
         $location = $file . (is_int($line) ? ':' . $line : '');
-        $rawResponse = strlen($response) > self::MAX_RAW_RESPONSE_BYTES
-            ? substr($response, 0, self::MAX_RAW_RESPONSE_BYTES) . "\n[truncated]"
-            : $response;
         $lines = [
             '=== Raw sandbox evidence ===',
             '$ cat ' . self::shellQuote($evidencePath),
@@ -676,11 +795,48 @@ final class Verifier
         $lines[] = 'attack artifact: ' . ($effectObserved ? 'observed' : 'absent');
         $lines[] = 'benign control reached same sink: ' . ($controlPassed ? 'yes' : 'no');
         $lines[] = 'benign control produced attack artifact: ' . ($controlEffectObserved ? 'yes' : 'no');
+        if ($reflection !== null) {
+            $lines[] = 'reflection response shows the effect, benign control response does not: '
+                . ($reflection['evidence'] !== null ? 'yes' : 'no');
+        }
         $lines[] = '';
         $lines[] = '=== Raw HTTP response (bounded to ' . self::MAX_RAW_RESPONSE_BYTES . ' bytes) ===';
-        $lines[] = rtrim($rawResponse);
+        $lines[] = self::boundedResponse($response, null);
+        if ($reflection !== null && $reflection['evidence'] !== null) {
+            $lines[] = '';
+            $lines[] = '=== Raw HTTP response to the reflection request (bounded to '
+                . self::MAX_RAW_RESPONSE_BYTES . ' bytes) ===';
+            $lines[] = self::boundedResponse($reflection['response'], $reflection['evidence']);
+        }
 
         return implode("\n", $lines);
+    }
+
+    /**
+     * The response, or its first bytes if it is longer than the bound. When the evidence lies past them, the
+     * headers and the lines around the evidence instead, with the omissions marked.
+     *
+     * @psalm-pure
+     */
+    private static function boundedResponse(string $response, ?string $evidence): string
+    {
+        if (strlen($response) <= self::MAX_RAW_RESPONSE_BYTES) {
+            return rtrim($response);
+        }
+        $offset = $evidence === null ? false : strpos($response, $evidence);
+        $headerEnd = strpos($response, "\r\n\r\n");
+        if ($evidence === null || $offset === false || $headerEnd === false
+            || $offset + strlen($evidence) <= self::MAX_RAW_RESPONSE_BYTES
+        ) {
+            return rtrim(substr($response, 0, self::MAX_RAW_RESPONSE_BYTES)) . "\n[truncated]";
+        }
+        $headers = substr($response, 0, $headerEnd);
+        $start = max($headerEnd + 4, $offset - intdiv(self::MAX_RAW_RESPONSE_BYTES, 4));
+        $lineStart = strrpos(substr($response, 0, $start), "\n");
+        $start = $lineStart === false ? $start : $lineStart + 1;
+
+        return $headers . "\n\n[...]\n"
+            . rtrim(substr($response, $start, self::MAX_RAW_RESPONSE_BYTES - strlen($headers))) . "\n[truncated]";
     }
 
     /**
@@ -756,12 +912,36 @@ final class Verifier
                 . self::phpString($canary) . ', ' . self::phpString($nonce) . '); } }' . "\n"
                 . $statement;
         }
+        if (self::startsInHtml($code, strlen(implode('', array_slice($lines, 0, $index))))) {
+            // The closing tag swallows the newline after it, so the page prints nothing extra.
+            $statement = '<?php ' . ltrim($statement, " \t") . '?>' . "\n";
+        }
         array_splice($lines, $index, 0, [$statement]);
         if (file_put_contents($file, implode('', $lines)) === false) {
             throw new RuntimeException('Could not instrument the reported sink');
         }
 
         return ['file' => $file, 'code' => $code];
+    }
+
+    /**
+     * Whether the byte at the offset is outside PHP tags, like the markup of `<p><?php include($page); ?></p>`.
+     *
+     * @psalm-pure
+     */
+    private static function startsInHtml(string $code, int $offset): bool
+    {
+        $position = 0;
+        foreach (token_get_all($code) as $token) {
+            $text = is_array($token) ? $token[1] : $token;
+            $position += strlen($text);
+            if ($position > $offset) {
+                return is_array($token)
+                    && ($token[0] === T_INLINE_HTML || $token[0] === T_OPEN_TAG || $token[0] === T_OPEN_TAG_WITH_ECHO);
+            }
+        }
+
+        return false;
     }
 
     private static function unlinkIfExists(string $file): void

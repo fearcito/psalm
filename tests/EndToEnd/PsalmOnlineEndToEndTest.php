@@ -26,6 +26,7 @@ use function random_bytes;
 use function sort;
 use function str_repeat;
 use function str_replace;
+use function substr_count;
 use function sys_get_temp_dir;
 
 use const DIRECTORY_SEPARATOR;
@@ -186,7 +187,10 @@ final class PsalmOnlineEndToEndTest extends TestCase
             ksort($findings);
             self::assertSame(
                 [
+                    'app/pages/capital.php',
+                    'app/pages/suffixed.php',
                     'app/tools/blacklist.php',
+                    'app/tools/blind.php',
                     'app/tools/filtered.php',
                     'app/tools/guarded.php',
                     'app/tools/interpolated.php',
@@ -210,6 +214,49 @@ final class PsalmOnlineEndToEndTest extends TestCase
             self::assertSame('1', $guarded['verification']['attack_parameters']['Submit'] ?? null);
             self::assertSame('shell-sink-argument-escape-v1', $guarded['fix']['operator'] ?? null);
             self::assertStringContainsString('escapeshellarg((string) $host)', $guarded['fix']['patch'] ?? '');
+            // The page echoes the command output, so `id` without the redirection shows the canary's identity.
+            $identity = $guarded['verification']['reflection']['evidence'] ?? '';
+            self::assertMatchesRegularExpression('/^uid=\d+/', $identity);
+            self::assertSame('hello;id;#', $guarded['verification']['reflection']['parameters']['host'] ?? null);
+            self::assertStringContainsString('# 2. Reflection', $guarded['verification']['proof']['command'] ?? '');
+            $guardedOutput = $guarded['verification']['proof']['stdout'] ?? '';
+            self::assertStringContainsString(
+                'reflection response shows the effect, benign control response does not: yes',
+                $guardedOutput,
+            );
+            self::assertStringContainsString("=== Raw HTTP response to the reflection request", $guardedOutput);
+            self::assertSame(2, substr_count($guardedOutput, $identity));
+
+            // The output is discarded, so only the canary shows the command ran.
+            $blind = $findings['app/tools/blind.php']['verification'];
+            self::assertIsArray($blind['reflection'] ?? null);
+            self::assertNull($blind['reflection']['evidence']);
+            self::assertStringNotContainsString('# 2. Reflection', $blind['proof']['command'] ?? '# 2. Reflection');
+            self::assertStringContainsString(
+                'reflection response shows the effect, benign control response does not: no',
+                $blind['proof']['stdout'] ?? '',
+            );
+
+            // Only a value containing "file" reaches the include: the file:// forms of the payload and the control.
+            $capital = $findings['app/pages/capital.php'];
+            self::assertTrue($capital['fix']['proven'] ?? false);
+            self::assertSame(2, $capital['verification']['attack_attempts'] ?? null);
+            self::assertStringStartsWith(
+                'file:///psalm-online-proof/include-',
+                $capital['verification']['attack_parameters']['page'] ?? '',
+            );
+            self::assertSame('file:///dev/null', $capital['verification']['control_parameters']['page'] ?? null);
+            self::assertSame('file:///etc/passwd', $capital['verification']['reflection']['parameters']['page'] ?? null);
+            self::assertMatchesRegularExpression(
+                '/^root:[^:]*:0:0:/',
+                $capital['verification']['reflection']['evidence'] ?? '',
+            );
+
+            // The include appends ".php", so it cannot read /etc/passwd.
+            $suffixed = $findings['app/pages/suffixed.php']['verification'];
+            self::assertSame(1, $suffixed['attack_attempts'] ?? null);
+            self::assertArrayHasKey('reflection', $suffixed);
+            self::assertNull($suffixed['reflection']);
 
             // The page strips ';', the first separator the verifier tries.
             $filtered = $findings['app/tools/filtered.php'];

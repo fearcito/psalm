@@ -245,6 +245,9 @@ final class Online
             }
 
             $verificationFinding = $finding;
+            if (is_array($verificationFinding['input'] ?? null)) {
+                $verificationFinding['input']['reproduced_attempt'] = $originalProof['attack_attempts'] - 1;
+            }
             if (is_string($candidate['control_callable'] ?? null)
                 && is_array($verificationFinding['input'] ?? null)
             ) {
