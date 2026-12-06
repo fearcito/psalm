@@ -8,17 +8,23 @@ use Amp\CancelledException;
 use Amp\Socket\ConnectException;
 use Amp\TimeoutCancellation;
 use RuntimeException;
+use Throwable;
 
 use function Amp\ByteStream\buffer;
 use function Amp\Socket\connect;
 use function Amp\delay;
 use function abs;
+use function array_filter;
 use function array_map;
+use function array_slice;
 use function array_splice;
+use function array_values;
 use function base64_encode;
 use function basename;
 use function bin2hex;
 use function clearstatcache;
+use function count;
+use function dirname;
 use function explode;
 use function file_exists;
 use function file_get_contents;
@@ -75,7 +81,9 @@ final class Verifier
      *     control_effect_observed: bool,
      *     method: 'GET'|'POST',
      *     endpoint: string,
+     *     route_resolution: 'probe'|'repository-path',
      *     attack_parameters: array<string, string>,
+     *     attack_attempts: int,
      *     control_parameters: array<string, string>,
      *     attack_response_sha256: string,
      *     control_response_sha256: string,
@@ -125,11 +133,15 @@ final class Verifier
         if (file_put_contents($callbackRouter, $routerCode) === false) {
             throw new RuntimeException('Could not create the verification controller');
         }
+        $entrypoint = self::entrypoint($input, $file);
+        $probe = $root . DIRECTORY_SEPARATOR . dirname($entrypoint) . DIRECTORY_SEPARATOR
+            . 'psalm-online-probe-' . $nonce . '.php';
         try {
+            self::writeProbe($root, $probe, $nonce);
             $stack = $this->stackLauncher->launch($root, $proofDirectory, $callbackRouter, $finding);
             try {
                 $this->awaitServer($stack->port);
-                [$attack, $control] = $this->payloads(
+                [$attacks, $control] = $this->payloads(
                     $family,
                     $input,
                     $nonce,
@@ -140,28 +152,16 @@ final class Verifier
                     'http://localhost:' . (string) ($stack->metadata['container_port'] ?? 80) . '/',
                     $callableName,
                 );
-                $method = ($input['superglobal'] ?? 'GET') === 'POST' ? 'POST' : 'GET';
-                $entrypoint = is_string($input['endpoint_file'] ?? null) && $input['endpoint_file'] !== ''
-                    ? $input['endpoint_file']
-                    : $file;
-                if ($stack->documentRoot !== '' && str_starts_with($entrypoint, $stack->documentRoot . '/')) {
-                    $entrypoint = substr($entrypoint, strlen($stack->documentRoot) + 1);
-                }
-                $path = '/' . self::urlPath($entrypoint);
+                [$method, $path, $routeResolution] = $this->requestTarget($stack, $entrypoint, $probe, $input);
 
-                self::unlinkIfExists($sinkMarker);
-                self::unlinkIfExists($canary);
-                self::unlinkIfExists($callbackLog);
-                $attackResponse = $this->request($stack->port, $method, $path, $attack, $input);
-                $attackSinkReached = $this->awaitFile($sinkMarker);
+                [$attack, $attempts, $attackResponse, $attackSinkReached, $effectObserved, $effectDetail]
+                    = $this->attack($stack->port, $method, $path, $attacks, $input, $family, [
+                        'sink' => $sinkMarker,
+                        'canary' => $canary,
+                        'callback' => $callbackLog,
+                        'nonce' => $nonce,
+                    ]);
                 $attackMarkerSize = $attackSinkReached ? (int) filesize($sinkMarker) : 0;
-                [$effectObserved, $effectDetail] = $this->observeEffect(
-                    $family,
-                    $canary,
-                    $callbackLog,
-                    $nonce,
-                    $input,
-                );
 
                 [$controlResponse, $controlSinkReached, $controlEffectObserved, $controlPassed]
                     = $this->verifyControl(
@@ -208,7 +208,9 @@ final class Verifier
                     'control_effect_observed' => $controlEffectObserved,
                     'method' => $method,
                     'endpoint' => $path,
+                    'route_resolution' => $routeResolution,
                     'attack_parameters' => $attack,
+                    'attack_attempts' => $attempts,
                     'control_parameters' => $control,
                     'attack_response_sha256' => hash('sha256', $attackResponse),
                     'control_response_sha256' => hash('sha256', $controlResponse),
@@ -225,12 +227,155 @@ final class Verifier
                 $stack->stop();
             }
         } finally {
+            self::unlinkIfExists($probe);
             if (file_put_contents($instrumentation['file'], $instrumentation['code']) === false) {
                 throw new RuntimeException('Could not restore the instrumented sink file');
             }
         }
 
         return $verification;
+    }
+
+    /**
+     * Put a PHP file next to the entrypoint. It prints the token's SHA-256, which neither its source nor its URL
+     * contains, so only PHP running the file produces it.
+     */
+    private static function writeProbe(string $root, string $probe, string $nonce): void
+    {
+        $rootPath = realpath($root);
+        $directory = realpath(dirname($probe));
+        if ($rootPath === false
+            || $directory === false
+            || ($directory !== $rootPath && !str_starts_with($directory, $rootPath . DIRECTORY_SEPARATOR))
+        ) {
+            throw new RuntimeException('Finding entrypoint escaped the repository checkout');
+        }
+        if (file_put_contents($probe, '<?php echo hash(\'sha256\', ' . self::phpString($nonce) . ");\n") === false) {
+            throw new RuntimeException('Could not create the route probe');
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $input
+     * @psalm-pure
+     */
+    private static function entrypoint(array $input, string $file): string
+    {
+        return is_string($input['endpoint_file'] ?? null) && $input['endpoint_file'] !== ''
+            ? $input['endpoint_file']
+            : $file;
+    }
+
+    /**
+     * @param array<string, mixed> $input
+     * @return array{'GET'|'POST', string, 'probe'|'repository-path'}
+     */
+    private function requestTarget(RunningStack $stack, string $entrypoint, string $probe, array $input): array
+    {
+        $method = ($input['method'] ?? $input['superglobal'] ?? 'GET') === 'POST' ? 'POST' : 'GET';
+        $path = $this->servedPath($stack->port, $entrypoint, $probe);
+        $routeResolution = 'probe';
+        if ($path === null) {
+            $routeResolution = 'repository-path';
+            $served = $entrypoint;
+            if ($stack->documentRoot !== '' && str_starts_with($served, $stack->documentRoot . '/')) {
+                $served = substr($served, strlen($stack->documentRoot) + 1);
+            }
+            $path = '/' . self::urlPath($served);
+        }
+        /** @var array<string, string> $query */
+        $query = is_array($input['query_parameters'] ?? null) ? $input['query_parameters'] : [];
+        if ($method === 'POST' && $query !== []) {
+            $path .= '?' . http_build_query($query, '', '&', PHP_QUERY_RFC3986);
+        }
+
+        return [$method, $path, $routeResolution];
+    }
+
+    /** @psalm-pure */
+    private static function probeToken(string $nonce): string
+    {
+        return hash('sha256', $nonce);
+    }
+
+    /**
+     * The URL path the stack serves the entrypoint at. A container often serves a subdirectory of the repository
+     * (`COPY ./app/ /var/www/html`), so the probe next to the entrypoint is requested below each suffix of the
+     * entrypoint's directory, longest first, until PHP answers with the token. The wait also covers applications
+     * that accept connections before they serve requests.
+     */
+    private function servedPath(int $port, string $entrypoint, string $probe): ?string
+    {
+        $token = self::probeToken(substr(basename($probe, '.php'), strlen('psalm-online-probe-')));
+        $directories = array_values(array_filter(
+            explode('/', dirname(str_replace('\\', '/', $entrypoint))),
+            static fn(string $segment): bool => $segment !== '' && $segment !== '.',
+        ));
+        $prefixes = [];
+        for ($i = 0; $i <= count($directories); $i++) {
+            $prefix = implode('/', array_slice($directories, $i));
+            $prefixes[] = $prefix === '' ? '/' : '/' . self::urlPath($prefix) . '/';
+        }
+
+        $deadline = microtime(true) + (float) ($this->timeout * 4);
+        do {
+            foreach ($prefixes as $prefix) {
+                try {
+                    $response = $this->request($port, 'GET', $prefix . rawurlencode(basename($probe)), [], []);
+                } catch (Throwable) {
+                    continue;
+                }
+                if (preg_match('#^HTTP/1\.[01] 200 #', $response) === 1
+                    && str_contains($response, $token)
+                ) {
+                    return $prefix . self::urlPath(basename($entrypoint));
+                }
+            }
+            delay(0.5);
+        } while (microtime(true) < $deadline);
+
+        return null;
+    }
+
+    /**
+     * Send the attacks in turn until one produces the family's effect, starting each from a clean marker, canary
+     * and callback log. Without an effect, the result is the last attack's.
+     *
+     * @param non-empty-list<array<string, string>> $attacks
+     * @param array<string, mixed> $input
+     * @param array{sink: string, canary: string, callback: string, nonce: string} $oracle
+     * @return array{array<string, string>, int, string, bool, bool, ?string}
+     */
+    private function attack(
+        int $port,
+        string $method,
+        string $path,
+        array $attacks,
+        array $input,
+        string $family,
+        array $oracle,
+    ): array {
+        $attempt = 0;
+        foreach ($attacks as $attack) {
+            $attempt++;
+            self::unlinkIfExists($oracle['sink']);
+            self::unlinkIfExists($oracle['canary']);
+            self::unlinkIfExists($oracle['callback']);
+            $response = $this->request($port, $method, $path, $attack, $input);
+            $sinkReached = $this->awaitFile($oracle['sink']);
+            [$effectObserved, $effectDetail] = $this->observeEffect(
+                $family,
+                $oracle['canary'],
+                $oracle['callback'],
+                $oracle['nonce'],
+                $input,
+            );
+            if ($effectObserved && $sinkReached) {
+                break;
+            }
+        }
+
+        return [$attack, $attempt, $response, $sinkReached, $effectObserved, $effectDetail];
     }
 
     /**
@@ -273,7 +418,7 @@ final class Verifier
 
     /**
      * @param array<string, mixed> $input
-     * @return array{array<string, string>, array<string, string>}
+     * @return array{non-empty-list<array<string, string>>, array<string, string>}
      */
     private function payloads(
         string $family,
@@ -287,20 +432,69 @@ final class Verifier
         string $callableName,
     ): array {
         $key = is_string($input['key'] ?? null) ? $input['key'] : '';
-        $controlCallable = is_string($input['control_callable'] ?? null)
-            ? $input['control_callable']
-            : 'strlen';
         $controlUrl = is_string($input['control_url'] ?? null)
             ? $input['control_url']
             : $stackControlUrl;
-        return match ($family) {
-            'os-command-execution' => [
-                [$key => self::encodeInput(
-                    $input,
+        if ($family === 'os-command-execution') {
+            // The common command separators, in the forms filters let through most often; the canary path is
+            // verifier-generated and needs no quoting.
+            $attacks = array_map(
+                static fn(string $value): array => [$key => self::encodeInput($input, $value)],
+                [
                     'hello;id > ' . self::shellQuote($canary) . ';#',
-                )],
-                [$key => self::encodeInput($input, 'hello')],
-            ],
+                    'hello|id>' . $canary,
+                    'hello||id>' . $canary,
+                    "hello\nid>" . $canary,
+                    'hello&id>' . $canary,
+                    '$(id>' . $canary . ')',
+                    '`id>' . $canary . '`',
+                ],
+            );
+            $control = [$key => self::encodeInput($input, 'hello')];
+        } else {
+            [$attack, $control] = $this->singlePayload(
+                $family,
+                $input,
+                $key,
+                $nonce,
+                $canary,
+                $proofDirectory,
+                $containerProofDirectory,
+                $callbackBaseUrl,
+                $controlUrl,
+                $callableName,
+            );
+            $attacks = [$attack];
+        }
+        /** @var array<string, string> $companions */
+        $companions = is_array($input['companion_parameters'] ?? null) ? $input['companion_parameters'] : [];
+
+        return [
+            array_map(static fn(array $attack): array => $attack + $companions, $attacks),
+            $control + $companions,
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $input
+     * @return array{array<string, string>, array<string, string>}
+     */
+    private function singlePayload(
+        string $family,
+        array $input,
+        string $key,
+        string $nonce,
+        string $canary,
+        string $proofDirectory,
+        string $containerProofDirectory,
+        string $callbackBaseUrl,
+        string $controlUrl,
+        string $callableName,
+    ): array {
+        $controlCallable = is_string($input['control_callable'] ?? null)
+            ? $input['control_callable']
+            : 'strlen';
+        return match ($family) {
             'code-execution' => [
                 [
                     $key => self::encodeInput($input, $callableName),

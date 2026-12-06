@@ -4,12 +4,20 @@ declare(strict_types=1);
 
 namespace Psalm\Internal\Online;
 
+use FilesystemIterator;
 use JsonException;
+use PhpToken;
+use RecursiveCallbackFilterIterator;
+use RecursiveDirectoryIterator;
+use RecursiveIteratorIterator;
 use RuntimeException;
+use SplFileInfo;
+use Throwable;
 
 use function array_filter;
 use function array_key_first;
 use function array_keys;
+use function array_slice;
 use function array_values;
 use function basename;
 use function bin2hex;
@@ -20,6 +28,7 @@ use function file_put_contents;
 use function get_object_vars;
 use function hash;
 use function implode;
+use function in_array;
 use function is_array;
 use function is_dir;
 use function is_file;
@@ -30,12 +39,15 @@ use function json_encode;
 use function max;
 use function microtime;
 use function preg_match;
+use function preg_split;
 use function random_bytes;
 use function realpath;
 use function str_contains;
 use function str_replace;
 use function str_starts_with;
+use function strlen;
 use function strtolower;
+use function substr;
 use function trim;
 use function usleep;
 
@@ -43,10 +55,17 @@ use const DIRECTORY_SEPARATOR;
 use const JSON_PRETTY_PRINT;
 use const JSON_THROW_ON_ERROR;
 use const JSON_UNESCAPED_SLASHES;
+use const T_DOUBLE_COLON;
+use const T_FUNCTION;
+use const T_NEW;
+use const T_NULLSAFE_OBJECT_OPERATOR;
+use const T_OBJECT_OPERATOR;
+use const T_STRING;
 
 /**
- * Builds and launches the repository's declared application stack in Docker. There is deliberately
- * no host-PHP or reduced-server fallback: a failed selected strategy is an operational failure.
+ * Builds and launches the repository's declared application stack in Docker. A declared stack that fails to build
+ * falls back to the generated PHP container, and the stack metadata records why. There is deliberately no host-PHP
+ * fallback.
  *
  * @internal
  */
@@ -83,43 +102,72 @@ final class StackLauncher
             ];
 
             $compose = self::composeManifest($root);
-            if ($compose !== null) {
-                return $this->launchCompose(
+            $dockerfile = $compose === null ? self::dockerfile($root, $finding) : null;
+            $fallback = [];
+            if ($compose !== null || $dockerfile !== null) {
+                $base = $cleanup;
+                try {
+                    return $compose !== null
+                        ? $this->launchCompose(
+                            $root,
+                            $proofDirectory,
+                            $finding,
+                            $compose,
+                            $network,
+                            $suffix,
+                            $cleanup,
+                        )
+                        : $this->launchDockerfile(
+                            $root,
+                            $proofDirectory,
+                            $dockerfile,
+                            $network,
+                            $suffix,
+                            $cleanup,
+                        );
+                } catch (StackBuildFailed $e) {
+                    // The commands the declared strategy added come first in $cleanup.
+                    foreach (array_slice($cleanup, 0, count($cleanup) - count($base)) as $command) {
+                        try {
+                            $this->processRunner->run($command, $root, $this->launchTimeout);
+                        } catch (Throwable) {
+                        }
+                    }
+                    $cleanup = $base;
+                    $fallback = [
+                        'declared_strategy' => $compose !== null ? 'compose' : 'dockerfile',
+                        'declared_build_failure' => self::failureSummary($e->getMessage()),
+                    ];
+                }
+            }
+
+            try {
+                return $this->launchPhpProject(
                     $root,
                     $proofDirectory,
                     $finding,
-                    $compose,
                     $network,
                     $suffix,
                     $cleanup,
+                    $fallback,
+                );
+            } catch (RuntimeException $e) {
+                if (!isset($fallback['declared_strategy'], $fallback['declared_build_failure'])) {
+                    throw $e;
+                }
+                throw new RuntimeException(
+                    'operational-failure: the declared ' . $fallback['declared_strategy'] . ' stack failed to build ('
+                    . $fallback['declared_build_failure'] . ') and the generated PHP stack failed too: '
+                    . $e->getMessage(),
+                    0,
+                    $e,
                 );
             }
-
-            $dockerfile = self::dockerfile($root, $finding);
-            if ($dockerfile !== null) {
-                return $this->launchDockerfile(
-                    $root,
-                    $proofDirectory,
-                    $dockerfile,
-                    $network,
-                    $suffix,
-                    $cleanup,
-                );
-            }
-
-            return $this->launchPhpProject(
-                $root,
-                $proofDirectory,
-                $finding,
-                $network,
-                $suffix,
-                $cleanup,
-            );
-        } catch (\Throwable $e) {
+        } catch (Throwable $e) {
             foreach ($cleanup as $command) {
                 try {
                     $this->processRunner->run($command, $root, $this->launchTimeout);
-                } catch (\Throwable) {
+                } catch (Throwable) {
                 }
             }
             throw $e;
@@ -247,7 +295,7 @@ final class StackLauncher
             [...$composeCommand, 'down', '--volumes', '--remove-orphans', '--rmi', 'local'],
             ...$cleanup,
         ];
-        $this->checked([...$composeCommand, 'up', '--build', '--detach'], $root, $this->buildTimeout);
+        $this->built([...$composeCommand, 'up', '--build', '--detach'], $root);
         $published = $this->composePort($composeCommand, $service, $port, $root);
 
         return new RunningStack(
@@ -272,11 +320,7 @@ final class StackLauncher
         $context = dirname($dockerfile);
         $image = 'psalm-online-project:' . $suffix;
         $name = 'psalm-online-project-' . $suffix;
-        $this->checked(
-            ['docker', 'build', '--tag', $image, '--file', $dockerfile, $context],
-            $root,
-            $this->buildTimeout,
-        );
+        $this->built(['docker', 'build', '--tag', $image, '--file', $dockerfile, $context], $root);
         $port = $this->imagePort($image, $dockerfile, $root);
         $cleanup = [
             ['docker', 'rm', '-f', $name],
@@ -303,6 +347,7 @@ final class StackLauncher
     /**
      * @param array<string, mixed> $finding
      * @param list<non-empty-list<string>> $cleanup
+     * @param array<string, string> $fallback
      */
     private function launchPhpProject(
         string $root,
@@ -311,6 +356,7 @@ final class StackLauncher
         string $network,
         string $suffix,
         array &$cleanup,
+        array $fallback,
     ): RunningStack {
         $endpoint = is_array($finding['input'] ?? null) && is_string($finding['input']['endpoint_file'] ?? null)
             ? $finding['input']['endpoint_file']
@@ -324,8 +370,9 @@ final class StackLauncher
         $documentRoot = is_file($root . DIRECTORY_SEPARATOR . 'public' . DIRECTORY_SEPARATOR . 'index.php')
             ? 'public'
             : '';
+        $phpVersion = self::phpVersion($root);
         $dockerfile = $proofDirectory . DIRECTORY_SEPARATOR . 'Dockerfile.php-project';
-        file_put_contents($dockerfile, self::phpProjectDockerfile($documentRoot));
+        file_put_contents($dockerfile, self::phpProjectDockerfile($documentRoot, $phpVersion));
         $image = 'psalm-online-php-project:' . $suffix;
         $name = 'psalm-online-php-project-' . $suffix;
         $this->checked(
@@ -349,7 +396,7 @@ final class StackLauncher
             $this->processRunner,
             $published,
             $documentRoot,
-            ['strategy' => 'php-project-adapter', 'container_port' => 8080],
+            ['strategy' => 'php-project-adapter', 'container_port' => 8080, 'php_version' => $phpVersion, ...$fallback],
             $cleanup,
             $this->launchTimeout,
         );
@@ -369,7 +416,7 @@ final class StackLauncher
         return [
             'docker', 'run', '--detach', '--name', $name,
             '--network', $network,
-            '--tmpfs', '/tmp:rw,nosuid,size=128m', '--tmpfs', '/run:rw,nosuid,size=16m',
+            '--tmpfs', '/tmp:rw,nosuid,size=128m',
             '--cap-drop', 'ALL', '--cap-add', 'CHOWN', '--cap-add', 'SETUID', '--cap-add', 'SETGID',
             '--security-opt', 'no-new-privileges',
             '--pids-limit', '256', '--memory', '2g', '--cpus', '2',
@@ -475,6 +522,121 @@ final class StackLauncher
         return $result;
     }
 
+    /** @param non-empty-list<string> $command */
+    private function built(array $command, string $root): void
+    {
+        $result = $this->processRunner->run($command, $root, $this->buildTimeout);
+        if ($result->exitCode !== 0) {
+            throw new StackBuildFailed(
+                'operational-failure: ' . implode(' ', $command) . ': '
+                . trim($result->stderr . "\n" . $result->stdout),
+            );
+        }
+    }
+
+    /**
+     * The line of a Docker build log that names the error, bounded for the run report.
+     *
+     * @psalm-pure
+     */
+    private static function failureSummary(string $message): string
+    {
+        $summary = '';
+        foreach (preg_split('/\R/', $message) ?: [] as $line) {
+            $line = trim($line);
+            if ($line === '') {
+                continue;
+            }
+            if ($summary === '' || str_contains($line, 'ERROR')) {
+                $summary = $line;
+            }
+        }
+
+        return strlen($summary) > 300 ? substr($summary, 0, 300) . '…' : $summary;
+    }
+
+    /**
+     * The newest PHP release line that still has every core function the repository calls: `mysql_*` and `ereg*`
+     * were removed in PHP 7.0, `each()` and `create_function()` in PHP 8.0.
+     */
+    private static function phpVersion(string $root): string
+    {
+        $version = '8.3';
+        $files = new RecursiveIteratorIterator(
+            new RecursiveCallbackFilterIterator(
+                new RecursiveDirectoryIterator($root, FilesystemIterator::SKIP_DOTS),
+                static fn(mixed $file): bool => !$file instanceof SplFileInfo || !$file->isDir()
+                    || !in_array($file->getFilename(), ['vendor', 'node_modules', '.git'], true),
+            ),
+        );
+        foreach ($files as $file) {
+            if (!$file instanceof SplFileInfo
+                || !$file->isFile() || strtolower($file->getExtension()) !== 'php' || $file->getSize() > 1_000_000) {
+                continue;
+            }
+            $code = file_get_contents($file->getPathname());
+            if (!is_string($code)) {
+                continue;
+            }
+            $required = self::requiredPhpVersion($code);
+            if ($required === '5.6') {
+                return $required;
+            }
+            if ($required === '7.4') {
+                $version = $required;
+            }
+        }
+
+        return $version;
+    }
+
+    /** @return '5.6'|'7.4'|null */
+    private static function requiredPhpVersion(string $code): ?string
+    {
+        try {
+            $tokens = PhpToken::tokenize($code);
+        } catch (Throwable) {
+            return null;
+        }
+        $required = null;
+        $previous = null;
+        foreach ($tokens as $index => $token) {
+            if ($token->isIgnorable()) {
+                continue;
+            }
+            if ($token->id === T_STRING
+                && !in_array(
+                    $previous,
+                    [T_OBJECT_OPERATOR, T_NULLSAFE_OBJECT_OPERATOR, T_DOUBLE_COLON, T_FUNCTION, T_NEW],
+                    true,
+                )
+            ) {
+                $next = $index + 1;
+                while (isset($tokens[$next]) && $tokens[$next]->isIgnorable()) {
+                    $next++;
+                }
+                if (isset($tokens[$next]) && $tokens[$next]->text === '(') {
+                    $name = strtolower($token->text);
+                    if (str_starts_with($name, 'mysql_')
+                        || in_array(
+                            $name,
+                            ['ereg', 'eregi', 'ereg_replace', 'eregi_replace', 'split', 'spliti', 'sql_regcase'],
+                            true,
+                        )
+                    ) {
+                        return '5.6';
+                    }
+                    if (in_array($name, ['each', 'create_function', 'money_format'], true)) {
+                        $required = '7.4';
+                    }
+                }
+            }
+            $previous = $token->id;
+        }
+
+        return $required;
+    }
+
     private static function composeManifest(string $root): ?string
     {
         foreach (['compose.yml', 'compose.yaml', 'docker-compose.yml', 'docker-compose.yaml'] as $name) {
@@ -574,9 +736,31 @@ final class StackLauncher
     }
 
     /** @psalm-pure */
-    private static function phpProjectDockerfile(string $documentRoot): string
+    private static function phpProjectDockerfile(string $documentRoot, string $phpVersion): string
     {
         $root = $documentRoot === '' ? '/var/www/html' : '/var/www/html/' . $documentRoot;
+        if ($phpVersion !== '8.3') {
+            // The Debian releases under these images are archived, so nothing is installed with apt. Their projects
+            // predate Composer, and their PHP extensions build from the PHP sources in the image.
+            $extensions = $phpVersion === '5.6' ? 'mysql mysqli pdo_mysql' : 'mysqli pdo_mysql';
+            $dockerfile = <<<'DOCKERFILE'
+FROM php:__PHP_VERSION__-apache
+RUN docker-php-ext-install __EXTENSIONS__ && printf 'short_open_tag=On\n' > /usr/local/etc/php/conf.d/psalm-online.ini
+WORKDIR /var/www/html
+COPY . /var/www/html
+RUN a2enmod rewrite headers \
+    && sed -ri 's!Listen 80!Listen 8080!g; s!<VirtualHost \*:80>!<VirtualHost *:8080>!g' \
+        /etc/apache2/ports.conf /etc/apache2/sites-available/000-default.conf
+RUN sed -ri 's!/var/www/html!__DOCUMENT_ROOT__!g' /etc/apache2/sites-available/000-default.conf \
+    && chown -R www-data:www-data /var/www/html
+EXPOSE 8080
+DOCKERFILE;
+            return str_replace(
+                ['__PHP_VERSION__', '__EXTENSIONS__', '__DOCUMENT_ROOT__'],
+                [$phpVersion, $extensions, $root],
+                $dockerfile,
+            );
+        }
         $dockerfile = <<<'DOCKERFILE'
 FROM php:8.3-apache
 RUN apt-get update && apt-get install -y --no-install-recommends git unzip libcurl4-openssl-dev libonig-dev libxml2-dev libzip-dev default-mysql-client && docker-php-ext-install curl mbstring mysqli pdo_mysql xml zip && rm -rf /var/lib/apt/lists/*

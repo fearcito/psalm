@@ -4,9 +4,11 @@ declare(strict_types=1);
 
 namespace Psalm\Internal\Online;
 
+use function array_slice;
 use function array_splice;
 use function array_unique;
 use function implode;
+use function in_array;
 use function is_array;
 use function is_int;
 use function is_string;
@@ -22,7 +24,15 @@ use function str_replace;
 use function str_starts_with;
 use function strlen;
 use function substr;
+use function token_get_all;
 use function trim;
+
+use const T_COMMENT;
+use const T_DOC_COMMENT;
+use const T_END_HEREDOC;
+use const T_START_HEREDOC;
+use const T_VARIABLE;
+use const T_WHITESPACE;
 
 /**
  * @internal
@@ -284,7 +294,12 @@ final class Fixer
         }
         $constructionIndexes = array_unique($constructionIndexes);
         if ($constructionIndexes === []) {
-            return null;
+            $escaped = self::escapeConcatenatedVariable($lines[$sinkIndex] ?? '', $taintedVariable);
+            if ($escaped === null) {
+                return null;
+            }
+            $lines[$sinkIndex] = $escaped;
+            return ['operator' => 'shell-sink-argument-escape-v1', 'code' => implode('', $lines)];
         }
 
         $firstIndex = min($constructionIndexes);
@@ -305,5 +320,59 @@ final class Fixer
         array_splice($lines, $firstIndex, 0, [$guard]);
 
         return ['operator' => 'shell-traced-argument-escape-v1', 'code' => implode('', $lines)];
+    }
+
+    /**
+     * Wrap each use of the variable that is concatenated into the sink's command line in escapeshellarg(). Returns
+     * null when the variable is interpolated into a string, or is the whole command rather than one of its
+     * arguments: escaping would then change what the command means.
+     *
+     * @psalm-pure
+     */
+    private static function escapeConcatenatedVariable(string $line, string $variable): ?string
+    {
+        $tokens = array_slice(token_get_all('<?php ' . $line), 1);
+        $result = '';
+        $inString = false;
+        $escaped = false;
+        foreach ($tokens as $index => $token) {
+            $text = is_array($token) ? $token[1] : $token;
+            $id = is_array($token) ? $token[0] : null;
+            if ($text === '"' || $id === T_START_HEREDOC || $id === T_END_HEREDOC) {
+                $inString = !$inString;
+            }
+            if ($id === T_VARIABLE && $text === $variable) {
+                if ($inString
+                    || (self::neighbour($tokens, $index, -1) !== '.' && self::neighbour($tokens, $index, 1) !== '.')
+                ) {
+                    return null;
+                }
+                $result .= 'escapeshellarg((string) ' . $text . ')';
+                $escaped = true;
+                continue;
+            }
+            $result .= $text;
+        }
+
+        return $escaped ? $result : null;
+    }
+
+    /**
+     * @param list<string|array{0: int, 1: string, 2: int}> $tokens
+     * @psalm-pure
+     */
+    private static function neighbour(array $tokens, int $index, int $direction): ?string
+    {
+        for ($i = $index + $direction; isset($tokens[$i]); $i += $direction) {
+            $token = $tokens[$i];
+            if (!is_array($token)) {
+                return $token;
+            }
+            if (!in_array($token[0], [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) {
+                return $token[1];
+            }
+        }
+
+        return null;
     }
 }

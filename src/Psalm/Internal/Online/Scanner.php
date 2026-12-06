@@ -39,6 +39,7 @@ use function trim;
 
 use const JSON_THROW_ON_ERROR;
 use const PHP_BINARY;
+use const PREG_SET_ORDER;
 use const STR_PAD_LEFT;
 
 /** @internal */
@@ -144,6 +145,7 @@ final class Scanner
             $input['required_cookies'] = self::requiredCookies($root, $input['endpoint_file']);
             $input['sink_suffix'] = self::sinkSuffix($issue);
             $input['required_url_suffix'] = self::requiredUrlSuffix($root, $input['endpoint_file']);
+            $input = [...$input, ...self::requestShape($root, $input)];
             $file = self::relativePath($root, (string) ($issue['file_path'] ?? $issue['file_name'] ?? ''));
             $line = is_int($issue['line_from'] ?? null) ? $issue['line_from'] : 0;
             $fingerprint = hash(
@@ -496,6 +498,79 @@ XML
         }
 
         return '';
+    }
+
+    /**
+     * The parameters the endpoint checks before its logic runs (`isset($_POST['Submit'])`,
+     * `$_GET['action'] == 'run'`), sent with both the attack and the control so that both take the checked branch:
+     * the compared literal, or `1`. The request is a POST when the attacked parameter comes from `$_POST`, or from
+     * `$_REQUEST` while a check reads `$_POST`; a POST sends checked `$_GET` parameters in the query string.
+     *
+     * @param array{superglobal: 'GET'|'POST'|'REQUEST', key: string, endpoint_file: string, ...} $input
+     * @return array{
+     *     method: 'GET'|'POST',
+     *     companion_parameters: array<string, string>,
+     *     query_parameters: array<string, string>
+     * }
+     */
+    private static function requestShape(string $root, array $input): array
+    {
+        /** @var array{GET: array<string, string>, POST: array<string, string>, REQUEST: array<string, string>} */
+        $checked = ['GET' => [], 'POST' => [], 'REQUEST' => []];
+        $rootPath = realpath($root);
+        $file = realpath($root . '/' . $input['endpoint_file']);
+        $code = $rootPath !== false && $file !== false && str_starts_with($file, $rootPath . '/')
+            ? file_get_contents($file)
+            : false;
+        if (is_string($code)) {
+            $parameter = '\\$_(GET|POST|REQUEST)\\s*\\[\\s*([\'"])([^\'"]+)\\2\\s*\\]';
+            preg_match_all(
+                '/' . $parameter . '\\s*===?\\s*([\'"])([^\'"]*)\\4/',
+                $code,
+                $comparisons,
+                PREG_SET_ORDER,
+            );
+            foreach ($comparisons as $comparison) {
+                if (isset($comparison[1], $comparison[3], $comparison[5])) {
+                    $checked[self::superglobal($comparison[1])][$comparison[3]] = $comparison[5];
+                }
+            }
+            preg_match_all('/\\b(?:isset|empty)\\s*\\(([^()]*)\\)/i', $code, $calls);
+            foreach ($calls[1] ?? [] as $arguments) {
+                preg_match_all('/' . $parameter . '/', $arguments, $references, PREG_SET_ORDER);
+                foreach ($references as $reference) {
+                    if (isset($reference[1], $reference[3])) {
+                        $checked[self::superglobal($reference[1])][$reference[3]] ??= '1';
+                    }
+                }
+            }
+        }
+        foreach (array_keys($checked) as $superglobal) {
+            unset($checked[$superglobal][$input['key']]);
+        }
+
+        $method = $input['superglobal'] === 'POST' || ($input['superglobal'] === 'REQUEST' && $checked['POST'] !== [])
+            ? 'POST'
+            : 'GET';
+
+        return [
+            'method' => $method,
+            'companion_parameters' => [...$checked[$method], ...$checked['REQUEST']],
+            'query_parameters' => $method === 'POST' ? $checked['GET'] : [],
+        ];
+    }
+
+    /**
+     * @return 'GET'|'POST'|'REQUEST'
+     * @psalm-pure
+     */
+    private static function superglobal(string $name): string
+    {
+        return match ($name) {
+            'GET' => 'GET',
+            'POST' => 'POST',
+            default => 'REQUEST',
+        };
     }
 
     /** @return list<string> */
