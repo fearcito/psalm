@@ -22,6 +22,7 @@ use function array_values;
 use function base64_encode;
 use function basename;
 use function bin2hex;
+use function chmod;
 use function clearstatcache;
 use function count;
 use function dirname;
@@ -250,7 +251,9 @@ final class Verifier
         ) {
             throw new RuntimeException('Finding entrypoint escaped the repository checkout');
         }
-        if (file_put_contents($probe, '<?php echo hash(\'sha256\', ' . self::phpString($nonce) . ");\n") === false) {
+        if (file_put_contents($probe, '<?php echo hash(\'sha256\', ' . self::phpString($nonce) . ");\n") === false
+            || !chmod($probe, 0644)
+        ) {
             throw new RuntimeException('Could not create the route probe');
         }
     }

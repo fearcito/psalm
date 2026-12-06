@@ -18,11 +18,13 @@ use function array_slice;
 use function array_values;
 use function assert;
 use function basename;
+use function chmod;
 use function copy;
 use function count;
 use function dirname;
 use function file;
 use function file_exists;
+use function fileperms;
 use function getcwd;
 use function gmdate;
 use function hash;
@@ -233,6 +235,9 @@ final class RepositoryManager
             RecursiveIteratorIterator::SELF_FIRST,
         );
 
+        // The run directory keeps the copy private. Inside it, the copy keeps the source's modes, because an image
+        // built from it serves its files as an unprivileged user and runs its scripts.
+        self::copyMode($sourceRoot, $destination);
         foreach ($iterator as $item) {
             assert($item instanceof SplFileInfo);
             $relative = substr($item->getPathname(), strlen($sourceRoot) + 1);
@@ -245,6 +250,15 @@ final class RepositoryManager
                     throw new RuntimeException('Could not copy ' . $item->getPathname());
                 }
             }
+            self::copyMode($item->getPathname(), $target);
+        }
+    }
+
+    private static function copyMode(string $source, string $target): void
+    {
+        $mode = fileperms($source);
+        if ($mode === false || !chmod($target, $mode & 0777)) {
+            throw new RuntimeException('Could not copy the mode of ' . $source);
         }
     }
 

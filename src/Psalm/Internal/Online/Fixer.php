@@ -7,13 +7,13 @@ namespace Psalm\Internal\Online;
 use function array_slice;
 use function array_splice;
 use function array_unique;
+use function count;
 use function implode;
 use function in_array;
 use function is_array;
 use function is_int;
 use function is_string;
 use function ltrim;
-use function min;
 use function preg_match;
 use function preg_match_all;
 use function preg_quote;
@@ -28,6 +28,7 @@ use function token_get_all;
 use function trim;
 
 use const T_COMMENT;
+use const T_CURLY_OPEN;
 use const T_DOC_COMMENT;
 use const T_END_HEREDOC;
 use const T_START_HEREDOC;
@@ -277,6 +278,15 @@ final class Fixer
             return null;
         }
 
+        $escaped = self::escapeConcatenatedVariable($lines[$sinkIndex] ?? '', $taintedVariable);
+        if ($escaped !== null) {
+            $lines[$sinkIndex] = $escaped;
+            return ['operator' => 'shell-sink-argument-escape-v1', 'code' => implode('', $lines)];
+        }
+
+        // Lines that build the command from the variable. A line that only reassigns the variable, such as a
+        // blacklist filter, keeps it the value the sink receives.
+        $reassignment = '/^\s*' . preg_quote($taintedVariable, '/') . '\s*=[^=]/';
         $constructionIndexes = [];
         foreach ($trace as $node) {
             if (!is_array($node)
@@ -287,6 +297,7 @@ final class Fixer
                 || !is_string($node['snippet'] ?? null)
                 || !str_contains($node['snippet'], $taintedVariable)
                 || str_contains($node['snippet'], $expression)
+                || preg_match($reassignment, $node['snippet']) === 1
             ) {
                 continue;
             }
@@ -294,60 +305,81 @@ final class Fixer
         }
         $constructionIndexes = array_unique($constructionIndexes);
         if ($constructionIndexes === []) {
-            $escaped = self::escapeConcatenatedVariable($lines[$sinkIndex] ?? '', $taintedVariable);
+            return null;
+        }
+
+        foreach ($constructionIndexes as $constructionIndex) {
+            $escaped = self::escapeConcatenatedVariable($lines[$constructionIndex] ?? '', $taintedVariable);
             if ($escaped === null) {
                 return null;
             }
-            $lines[$sinkIndex] = $escaped;
-            return ['operator' => 'shell-sink-argument-escape-v1', 'code' => implode('', $lines)];
+            $lines[$constructionIndex] = $escaped;
         }
-
-        $firstIndex = min($constructionIndexes);
-        $safeVariable = '$_psalmOnlineShellArg'
-            . substr((string) ($finding['fingerprint'] ?? 'finding'), 0, 8);
-        foreach ($constructionIndexes as $constructionIndex) {
-            if (!isset($lines[$constructionIndex])) {
-                return null;
-            }
-            $lines[$constructionIndex] = str_replace(
-                $taintedVariable,
-                $safeVariable,
-                $lines[$constructionIndex],
-            );
-        }
-        $guard = self::indent($lines[$firstIndex]) . $safeVariable . ' = escapeshellarg((string) '
-            . $taintedVariable . ");\n";
-        array_splice($lines, $firstIndex, 0, [$guard]);
 
         return ['operator' => 'shell-traced-argument-escape-v1', 'code' => implode('', $lines)];
     }
 
     /**
-     * Wrap each use of the variable that is concatenated into the sink's command line in escapeshellarg(). Returns
-     * null when the variable is interpolated into a string, or is the whole command rather than one of its
-     * arguments: escaping would then change what the command means.
+     * Wrap each use of the variable that is an argument of the sink's command line in escapeshellarg(): concatenated
+     * to it, or interpolated as `$variable` or `{$variable}` into a double-quoted string, which is split around it.
+     * Returns null for any other use, e.g. the variable as the whole command or in a heredoc: escaping it there
+     * would change what the command means.
      *
      * @psalm-pure
      */
     private static function escapeConcatenatedVariable(string $line, string $variable): ?string
     {
         $tokens = array_slice(token_get_all('<?php ' . $line), 1);
+        $escapedVariable = 'escapeshellarg((string) ' . $variable . ')';
         $result = '';
         $inString = false;
+        $inHeredoc = false;
         $escaped = false;
-        foreach ($tokens as $index => $token) {
+        $count = count($tokens);
+        for ($index = 0; $index < $count; $index++) {
+            $token = $tokens[$index];
             $text = is_array($token) ? $token[1] : $token;
             $id = is_array($token) ? $token[0] : null;
-            if ($text === '"' || $id === T_START_HEREDOC || $id === T_END_HEREDOC) {
+            if ($text === '"' && !$inHeredoc) {
                 $inString = !$inString;
+            } elseif ($id === T_START_HEREDOC || $id === T_END_HEREDOC) {
+                $inHeredoc = !$inHeredoc;
             }
-            if ($id === T_VARIABLE && $text === $variable) {
-                if ($inString
-                    || (self::neighbour($tokens, $index, -1) !== '.' && self::neighbour($tokens, $index, 1) !== '.')
-                ) {
+            if ($inString
+                && $id === T_CURLY_OPEN
+                && self::text($tokens, $index + 1) === $variable
+                && self::text($tokens, $index + 2) === '}'
+            ) {
+                if (self::opensShellQuote(self::text($tokens, $index - 1))) {
                     return null;
                 }
-                $result .= 'escapeshellarg((string) ' . $text . ')';
+                $result .= '" . ' . $escapedVariable . ' . "';
+                $escaped = true;
+                $index += 2;
+                continue;
+            }
+            if ($id === T_VARIABLE && $text === $variable) {
+                if ($inHeredoc) {
+                    return null;
+                }
+                if ($inString) {
+                    $next = self::text($tokens, $index + 1);
+                    if ($next === '[' || $next === '->' || $next === '?->'
+                        || self::opensShellQuote(self::text($tokens, $index - 1))
+                    ) {
+                        return null;
+                    }
+                    $result .= '" . ' . $escapedVariable . ' . "';
+                } elseif (self::neighbour($tokens, $index, -1) === '.' || self::neighbour($tokens, $index, 1) === '.') {
+                    if (self::neighbour($tokens, $index, -1) === '.'
+                        && self::opensShellQuote(self::neighbour($tokens, $index, -2))
+                    ) {
+                        return null;
+                    }
+                    $result .= $escapedVariable;
+                } else {
+                    return null;
+                }
                 $escaped = true;
                 continue;
             }
@@ -361,18 +393,51 @@ final class Fixer
      * @param list<string|array{0: int, 1: string, 2: int}> $tokens
      * @psalm-pure
      */
-    private static function neighbour(array $tokens, int $index, int $direction): ?string
+    private static function text(array $tokens, int $index): ?string
     {
-        for ($i = $index + $direction; isset($tokens[$i]); $i += $direction) {
+        if (!isset($tokens[$index])) {
+            return null;
+        }
+
+        return is_array($tokens[$index]) ? $tokens[$index][1] : $tokens[$index];
+    }
+
+    /**
+     * @param list<string|array{0: int, 1: string, 2: int}> $tokens
+     * @psalm-pure
+     */
+    private static function neighbour(array $tokens, int $index, int $offset): ?string
+    {
+        $step = $offset < 0 ? -1 : 1;
+        $remaining = $offset * $step;
+        for ($i = $index + $step; isset($tokens[$i]); $i += $step) {
             $token = $tokens[$i];
-            if (!is_array($token)) {
-                return $token;
+            if (is_array($token) && in_array($token[0], [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) {
+                continue;
             }
-            if (!in_array($token[0], [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) {
-                return $token[1];
+            if (--$remaining === 0) {
+                return is_array($token) ? $token[1] : $token;
             }
         }
 
         return null;
+    }
+
+    /**
+     * Whether PHP string source that precedes the variable ends inside a shell quote it opened, as in `"ping \""`
+     * or `'ping "'`. escapeshellarg() quoting does not apply inside another shell quote.
+     *
+     * @psalm-pure
+     */
+    private static function opensShellQuote(?string $literal): bool
+    {
+        if ($literal === null) {
+            return false;
+        }
+        if (preg_match('/^([\'"])(.*)\1$/s', $literal, $matches) === 1 && isset($matches[2])) {
+            $literal = $matches[2];
+        }
+
+        return preg_match('/(?:\\\\"|\'|")$/', $literal) === 1;
     }
 }

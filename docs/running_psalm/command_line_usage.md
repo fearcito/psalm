@@ -60,6 +60,10 @@ With no `--repo` or `--repos-file`, discovery selects recently updated public PH
 GitHub CLI. The final stdout document uses the `psalm-online/v1` JSON schema; progress goes to stderr, and the
 private run directory contains copied checkouts, proof artifacts, patches, and `run.json`.
 
+Psalm runs the application with the repository's Compose file or Dockerfile. If there is none, or it fails to build,
+Psalm generates an Apache container on the newest PHP version that still has every core function the code calls (5.6
+for `mysql_*()`, 7.4 for `each()`). The stack's `strategy` in the report says which one ran.
+
 The first deterministic operators cover OS command execution (`TaintedShell`), attacker-controlled callable
 execution (`TaintedCallable`), local file inclusion (`TaintedInclude`), and SSRF (`TaintedSSRF`). A fix is marked
 `proven` only after the exploit/fix/restore proof sandwich passes. `--satori-sync` creates private Satori issues

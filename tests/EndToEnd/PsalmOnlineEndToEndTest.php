@@ -11,6 +11,7 @@ use Psalm\Internal\Online\SatoriSynchronizer;
 use Symfony\Component\Filesystem\Filesystem;
 
 use function array_column;
+use function array_keys;
 use function array_unique;
 use function bin2hex;
 use function chmod;
@@ -20,6 +21,7 @@ use function hash_file;
 use function is_array;
 use function is_string;
 use function json_decode;
+use function ksort;
 use function random_bytes;
 use function sort;
 use function str_repeat;
@@ -142,6 +144,107 @@ final class PsalmOnlineEndToEndTest extends TestCase
                 self::assertSame($hash, hash_file('sha256', $source . DIRECTORY_SEPARATOR . $file));
             }
             self::assertSame('', $process->getErrorOutput());
+        } finally {
+            $filesystem->remove($workspace);
+        }
+    }
+
+    public function testOnlineReachesAndFixesCodeWhereItsStackServesIt(): void
+    {
+        $fixture = __DIR__ . '/../fixtures/PsalmOnlineStacks';
+        $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnlineStacks-' . bin2hex(random_bytes(8));
+        $filesystem = new Filesystem();
+        $filesystem->mirror($fixture, $workspace);
+
+        try {
+            $process = self::newProcess(
+                [
+                    PHP_BINARY,
+                    $this->psalm,
+                    'online',
+                    '--repo=' . $workspace . DIRECTORY_SEPARATOR . 'served',
+                    '--repo=' . $workspace . DIRECTORY_SEPARATOR . 'legacy',
+                    '--out=' . $workspace . DIRECTORY_SEPARATOR . 'runs',
+                    '--no-progress',
+                ],
+                dirname($this->psalm),
+                self::agentEnvVarsToUnset(),
+            );
+            $process->setTimeout(1800);
+            $process->mustRun();
+
+            /** @var mixed $decoded */
+            $decoded = json_decode($process->getOutput(), true, 512, JSON_THROW_ON_ERROR);
+            self::assertIsArray($decoded);
+            self::assertSame([], $decoded['repository_errors'] ?? null);
+            $findings = [];
+            foreach (is_array($decoded['findings'] ?? null) ? $decoded['findings'] : [] as $finding) {
+                if (is_array($finding) && is_string($finding['file'] ?? null)) {
+                    $findings[$finding['file']] = $finding;
+                }
+            }
+            ksort($findings);
+            self::assertSame(
+                [
+                    'app/tools/blacklist.php',
+                    'app/tools/filtered.php',
+                    'app/tools/guarded.php',
+                    'app/tools/interpolated.php',
+                    'app/tools/quoted.php',
+                    'lookup.php',
+                ],
+                array_keys($findings),
+            );
+            foreach ($findings as $finding) {
+                self::assertTrue($finding['verification']['exploited'] ?? false);
+                self::assertSame('probe', $finding['verification']['route_resolution'] ?? null);
+            }
+
+            // The Dockerfile serves app/ at the web root.
+            $guarded = $findings['app/tools/guarded.php'];
+            self::assertTrue($guarded['fix']['proven'] ?? false);
+            self::assertSame('dockerfile', $guarded['verification']['stack']['strategy'] ?? null);
+            self::assertSame('/tools/guarded.php', $guarded['verification']['endpoint'] ?? null);
+            // isset($_POST['Submit']) guards the sink of a $_REQUEST parameter.
+            self::assertSame('POST', $guarded['verification']['method'] ?? null);
+            self::assertSame('1', $guarded['verification']['attack_parameters']['Submit'] ?? null);
+            self::assertSame('shell-sink-argument-escape-v1', $guarded['fix']['operator'] ?? null);
+            self::assertStringContainsString('escapeshellarg((string) $host)', $guarded['fix']['patch'] ?? '');
+
+            // The page strips ';', the first separator the verifier tries.
+            $filtered = $findings['app/tools/filtered.php'];
+            self::assertTrue($filtered['fix']['proven'] ?? false);
+            self::assertSame('/tools/filtered.php', $filtered['verification']['endpoint'] ?? null);
+            self::assertGreaterThan(1, $filtered['verification']['attack_attempts'] ?? 0);
+            self::assertSame('shell-sink-argument-escape-v1', $filtered['fix']['operator'] ?? null);
+
+            // A filter that reassigns the variable stays before the escaping.
+            $blacklist = $findings['app/tools/blacklist.php']['fix'];
+            self::assertTrue($blacklist['proven'] ?? false);
+            self::assertStringContainsString(
+                '+echo shell_exec("printf \'%s\' " . escapeshellarg((string) $host));',
+                $blacklist['patch'] ?? '',
+            );
+            self::assertStringNotContainsString('-$host = str_replace', $blacklist['patch'] ?? '');
+
+            $interpolated = $findings['app/tools/interpolated.php']['fix'];
+            self::assertTrue($interpolated['proven'] ?? false);
+            self::assertStringContainsString(
+                '"printf \'%s\' " . escapeshellarg((string) $host) . ""',
+                $interpolated['patch'] ?? '',
+            );
+
+            // Inside shell double quotes escapeshellarg() does not stop $(...), so no fix is offered.
+            self::assertFalse($findings['app/tools/quoted.php']['fix']['available'] ?? true);
+            self::assertSame('no-compatible-operator', $findings['app/tools/quoted.php']['fix']['reason'] ?? null);
+
+            // The declared base image does not exist, and mysql_connect() was removed in PHP 7.0.
+            self::assertTrue($findings['lookup.php']['fix']['proven'] ?? false);
+            $legacy = $findings['lookup.php']['verification']['stack'] ?? [];
+            self::assertSame('php-project-adapter', $legacy['strategy'] ?? null);
+            self::assertSame('5.6', $legacy['php_version'] ?? null);
+            self::assertSame('dockerfile', $legacy['declared_strategy'] ?? null);
+            self::assertStringContainsString('missing-base-image', $legacy['declared_build_failure'] ?? '');
         } finally {
             $filesystem->remove($workspace);
         }

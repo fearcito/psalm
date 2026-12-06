@@ -652,9 +652,9 @@ final class StackLauncher
     private static function dockerfile(string $root, array $finding): ?string
     {
         $relative = is_string($finding['file'] ?? null) ? $finding['file'] : '';
-        $directory = dirname($root . DIRECTORY_SEPARATOR . $relative);
+        $directory = realpath(dirname($root . DIRECTORY_SEPARATOR . $relative));
         $rootPath = realpath($root);
-        while ($rootPath !== false && str_starts_with($directory, $rootPath)) {
+        while ($rootPath !== false && $directory !== false && str_starts_with($directory, $rootPath)) {
             $candidate = $directory . DIRECTORY_SEPARATOR . 'Dockerfile';
             if (is_file($candidate)) {
                 return $candidate;
