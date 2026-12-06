@@ -12,8 +12,6 @@ use function posix_kill;
 use function posix_setpgid;
 use function putenv;
 
-use const SIGKILL;
-
 /**
  * Stops a process together with the ones it started: Psalm restarts itself without Xdebug in a child process, and
  * analyses in forked workers. Not on Windows, nor without the posix extension.
@@ -52,7 +50,7 @@ final class ProcessGroup
     public static function kill(Process $process): void
     {
         if (function_exists('posix_kill')) {
-            @posix_kill(-$process->getPid(), SIGKILL);
+            @posix_kill(-$process->getPid(), 9);
         }
 
         $process->kill();

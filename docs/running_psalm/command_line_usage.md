@@ -42,6 +42,27 @@ An explicit `--output-format` always wins, and `--report=FILE` is not affected:
 
 All three print the same Markdown page and exit with status `0`. For an unknown issue Psalm prints `Unknown issue: …` to stderr and exits with status `1`.
 
+## Reproducing and fixing exploitable findings
+
+`psalm online` turns supported security-analysis findings into runtime proofs and proven patches. It scans a
+private checkout, verifies an attacker-controlled effect with a per-run canary and a benign control, applies a
+typed deterministic fix, verifies that the attack is blocked while the control still works, then restores the
+original and reproduces the attack again. The source repository is never modified.
+
+```bash
+./vendor/bin/psalm online --repo=. --out=./runs/psalm-online
+./vendor/bin/psalm online --repo=owner/repository --no-progress
+./vendor/bin/psalm online --since=72h --limit=20
+```
+
+With no `--repo` or `--repos-file`, discovery selects recently updated public PHP repositories through the
+GitHub CLI. The final stdout document uses the `psalm-online/v1` JSON schema; progress goes to stderr, and the
+private run directory contains copied checkouts, proof artifacts, patches, and `run.json`.
+
+The first deterministic operators cover OS command execution (`TaintedShell`), attacker-controlled callable
+execution (`TaintedCallable`), local file inclusion (`TaintedInclude`), and SSRF (`TaintedSSRF`). A fix is marked
+`proven` only after the exploit/fix/restore proof sandwich passes. Use `psalm online --help` for all options.
+
 ## Statistics
 
 At the end of a run Psalm prints (except [for an AI agent](ai_agents.md#what-changes-under-an-agent)) how long it took, how much memory it used and how much of the code it could infer types for, plus the output of `--stats` and [`--debug-performance`](performance.md) if you give them. With any output format other than `console`, `phpstorm` and `github` (`json`, `checkstyle`, `sarif`, …) this goes to stderr, so that stdout stays the report; `--no-progress` leaves stderr empty.

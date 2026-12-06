@@ -5,6 +5,17 @@ Every option: `vendor/bin/psalm --help`.
 Run Psalm on the PHP version CI uses: a Psalm installed in a tool directory (`tools/psalm`,
 `bamarni/composer-bin-plugin`) has its own lock file and may need a newer PHP than the package.
 
+## Online exploit and fix verification
+
+`vendor/bin/psalm online --repo=PATH` scans a private copy, verifies supported security findings with causal
+canaries and benign controls, synthesizes a deterministic fix, and retains it only when the attack is blocked,
+the control still works, and restoring the original reproduces the exploit. It currently supports OS command
+execution, attacker-controlled callable execution, local file inclusion, and SSRF.
+
+Use repeated `--repo`, `--repos-file`, or GitHub discovery with `--since=72h --limit=20`. `--out` selects the
+durable private artifact root; `--no-fix` only verifies; `--no-progress` keeps stderr empty. Stdout and `run.json`
+use the `psalm-online/v1` schema. The supplied repository is not modified.
+
 ## Output formats
 
 | `--output-format=` | For |

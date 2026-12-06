@@ -3,7 +3,15 @@
 
 namespace Psalm;
 
+use LogicException;
+use Psalm\Internal\Cli\Online;
 use Psalm\Internal\Cli\Psalm;
 
+use const PHP_SAPI;
+
 require_once __DIR__ . '/src/Psalm/Internal/Cli/Psalm.php';
+if (PHP_SAPI !== 'cli') {
+    throw new LogicException('Psalm can only be run from the command line');
+}
+Online::dispatch($argv);
 Psalm::run($argv);

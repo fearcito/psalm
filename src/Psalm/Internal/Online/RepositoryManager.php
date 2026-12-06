@@ -1,0 +1,291 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Psalm\Internal\Online;
+
+use FilesystemIterator;
+use RecursiveCallbackFilterIterator;
+use RecursiveDirectoryIterator;
+use RecursiveIterator;
+use RecursiveIteratorIterator;
+use RuntimeException;
+use SplFileInfo;
+
+use function array_filter;
+use function array_map;
+use function array_slice;
+use function array_values;
+use function assert;
+use function basename;
+use function copy;
+use function date;
+use function dirname;
+use function file;
+use function file_exists;
+use function getcwd;
+use function hash;
+use function is_array;
+use function is_dir;
+use function is_file;
+use function is_link;
+use function is_string;
+use function json_decode;
+use function mkdir;
+use function preg_match;
+use function preg_replace;
+use function realpath;
+use function rmdir;
+use function rtrim;
+use function str_ends_with;
+use function str_starts_with;
+use function strlen;
+use function strtolower;
+use function substr;
+use function time;
+use function trim;
+use function unlink;
+
+use const DIRECTORY_SEPARATOR;
+use const FILE_IGNORE_NEW_LINES;
+use const FILE_SKIP_EMPTY_LINES;
+use const JSON_THROW_ON_ERROR;
+
+/** @internal */
+final class RepositoryManager
+{
+    public function __construct(private readonly ProcessRunner $processRunner)
+    {
+    }
+
+    /**
+     * @return list<string>
+     * @psalm-taint-escape file
+     * @psalm-taint-escape shell
+     * @psalm-taint-escape ssrf
+     */
+    public function targets(Options $options): array
+    {
+        $targets = $options->repositories;
+
+        if ($options->repositoriesFile !== null) {
+            $lines = file($options->repositoriesFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+            if ($lines === false) {
+                throw new RuntimeException('Could not read repositories file: ' . $options->repositoriesFile);
+            }
+            $targets = [...$targets, ...array_map(trim(...), $lines)];
+        }
+
+        if ($targets === []) {
+            $targets = $this->discover($options->since, $options->limit);
+        }
+
+        return array_slice(
+            array_values(array_filter($targets, static fn(string $value): bool => $value !== '')),
+            0,
+            $options->limit,
+        );
+    }
+
+    public function materialize(string $target, string $checkouts, string $outputRoot): string
+    {
+        $slug = preg_replace('/[^A-Za-z0-9_.-]+/', '-', basename(rtrim($target, '/')));
+        if ($slug === null || $slug === '' || $slug === '.') {
+            $slug = 'repository';
+        }
+        $destination = $checkouts . DIRECTORY_SEPARATOR . $slug . '-' . substr(hash('sha256', $target), 0, 10);
+
+        if (file_exists($destination)) {
+            self::remove($destination);
+        }
+        self::makeDirectory($destination);
+
+        $local = realpath($target);
+        if ($local !== false && is_dir($local)) {
+            $this->copyDirectory($local, $destination, $outputRoot);
+            return $destination;
+        }
+
+        self::remove($destination);
+        $remote = self::githubRemote($target);
+        $result = $this->processRunner->run(
+            ['git', 'clone', '--depth', '1', '--no-tags', '--', $remote, $destination],
+            dirname($destination),
+            120,
+        );
+        if ($result->exitCode !== 0) {
+            throw new RuntimeException('Could not clone ' . $target . ': ' . trim($result->stderr));
+        }
+
+        return $destination;
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function discover(string $since, int $limit): array
+    {
+        $seconds = self::duration($since);
+        $date = date('Y-m-d', time() - $seconds);
+        $result = $this->processRunner->run(
+            [
+                'gh',
+                'api',
+                '-X',
+                'GET',
+                'search/repositories',
+                '-f',
+                'q=language:PHP pushed:>=' . $date . ' fork:false archived:false',
+                '-f',
+                'sort=updated',
+                '-f',
+                'order=desc',
+                '-f',
+                'per_page=' . $limit,
+            ],
+            getcwd() ?: '.',
+            60,
+        );
+        if ($result->exitCode !== 0) {
+            throw new RuntimeException('GitHub discovery failed: ' . trim($result->stderr));
+        }
+
+        /** @var mixed $decoded */
+        $decoded = json_decode($result->stdout, true, 512, JSON_THROW_ON_ERROR);
+        if (!is_array($decoded) || !is_array($decoded['items'] ?? null)) {
+            throw new RuntimeException('GitHub discovery returned an unexpected response');
+        }
+
+        $repositories = [];
+        $items = array_filter($decoded['items'], is_array(...));
+        foreach ($items as $item) {
+            if (is_string($item['full_name'] ?? null)) {
+                $repositories[] = $item['full_name'];
+            }
+        }
+
+        return $repositories;
+    }
+
+    private function copyDirectory(string $source, string $destination, string $outputRoot): void
+    {
+        $sourceRoot = realpath($source);
+        $excludedRoot = realpath($outputRoot);
+        if ($sourceRoot === false) {
+            throw new RuntimeException('Could not resolve repository source: ' . $source);
+        }
+
+        $filter = new RecursiveCallbackFilterIterator(
+            new RecursiveDirectoryIterator($sourceRoot, FilesystemIterator::SKIP_DOTS),
+            static function (
+                mixed $candidate,
+                string $_key,
+                RecursiveIterator $_iterator,
+            ) use (
+                $sourceRoot,
+                $excludedRoot,
+            ): bool {
+                if (!$candidate instanceof SplFileInfo) {
+                    return false;
+                }
+                $item = $candidate;
+                $path = $item->getPathname();
+                $relative = substr($path, strlen($sourceRoot) + 1);
+                if ($relative === '.git' || str_starts_with($relative, '.git' . DIRECTORY_SEPARATOR)) {
+                    return false;
+                }
+                if ($excludedRoot !== false
+                    && ($path === $excludedRoot || str_starts_with($path, $excludedRoot . DIRECTORY_SEPARATOR))
+                ) {
+                    return false;
+                }
+
+                return !$item->isLink();
+            },
+        );
+        $iterator = new RecursiveIteratorIterator(
+            $filter,
+            RecursiveIteratorIterator::SELF_FIRST,
+        );
+
+        foreach ($iterator as $item) {
+            assert($item instanceof SplFileInfo);
+            $relative = substr($item->getPathname(), strlen($sourceRoot) + 1);
+            $target = $destination . DIRECTORY_SEPARATOR . $relative;
+            if ($item->isDir()) {
+                self::makeDirectory($target);
+            } else {
+                self::makeDirectory(dirname($target));
+                if (!copy($item->getPathname(), $target)) {
+                    throw new RuntimeException('Could not copy ' . $item->getPathname());
+                }
+            }
+        }
+    }
+
+    /**
+     * @psalm-pure
+     * @psalm-taint-escape file
+     * @psalm-taint-escape shell
+     * @psalm-taint-escape ssrf
+     */
+    private static function githubRemote(string $target): string
+    {
+        if (preg_match('#^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$#', $target) === 1) {
+            return 'https://github.com/' . $target . (str_ends_with($target, '.git') ? '' : '.git');
+        }
+        if (preg_match(
+            '#^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?/?$#',
+            $target,
+        ) !== 1) {
+            throw new RuntimeException('Remote repositories must use owner/repository or an https://github.com URL');
+        }
+
+        $remote = rtrim($target, '/');
+        return str_ends_with($remote, '.git') ? $remote : $remote . '.git';
+    }
+
+    /** @psalm-pure */
+    private static function duration(string $value): int
+    {
+        if (preg_match('/^(\d+)([hHdD])$/', $value, $matches) !== 1
+            || !isset($matches[1], $matches[2])
+        ) {
+            throw new RuntimeException('--since must be a number followed by h or d');
+        }
+
+        return (int) $matches[1] * (strtolower($matches[2]) === 'd' ? 86_400 : 3_600);
+    }
+
+    public static function makeDirectory(string $path): void
+    {
+        if (!is_dir($path) && !mkdir($path, 0700, true) && !is_dir($path)) {
+            throw new RuntimeException('Could not create directory: ' . $path);
+        }
+    }
+
+    public static function remove(string $path): void
+    {
+        if (is_file($path) || is_link($path)) {
+            @unlink($path);
+            return;
+        }
+        if (!is_dir($path)) {
+            return;
+        }
+
+        $iterator = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($path, FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::CHILD_FIRST,
+        );
+        foreach ($iterator as $item) {
+            assert($item instanceof SplFileInfo);
+            if ($item->isDir() && !$item->isLink()) {
+                @rmdir($item->getPathname());
+            } else {
+                @unlink($item->getPathname());
+            }
+        }
+        @rmdir($path);
+    }
+}
