@@ -17,6 +17,8 @@ use function chmod;
 use function dirname;
 use function file_put_contents;
 use function hash_file;
+use function is_array;
+use function is_string;
 use function json_decode;
 use function random_bytes;
 use function sort;
@@ -84,11 +86,38 @@ final class PsalmOnlineEndToEndTest extends TestCase
             ], $families);
 
             foreach ($findings as $finding) {
-                self::assertIsArray($finding);
-                self::assertTrue($finding['verification']['exploited'] ?? false);
-                self::assertTrue($finding['verification']['causal_effect_observed'] ?? false);
-                self::assertTrue($finding['verification']['benign_control_passed'] ?? false);
-                self::assertSame('compose', $finding['verification']['stack']['strategy'] ?? null);
+                if (!is_array($finding)) {
+                    self::fail('Psalm online finding must be an object');
+                }
+                $verification = $finding['verification'] ?? null;
+                if (!is_array($verification)) {
+                    self::fail('Psalm online finding must contain verification');
+                }
+                $stack = $verification['stack'] ?? null;
+                $proof = $verification['proof'] ?? null;
+                if (!is_array($stack) || !is_array($proof)) {
+                    self::fail('Psalm online verification must contain its stack and proof');
+                }
+                $affected = is_string($finding['affected'] ?? null) ? $finding['affected'] : '';
+                $proofCommand = is_string($proof['command'] ?? null) ? $proof['command'] : '';
+                $proofOutput = is_string($proof['stdout'] ?? null) ? $proof['stdout'] : '';
+                $family = is_string($finding['family'] ?? null) ? $finding['family'] : '';
+                self::assertTrue($verification['exploited'] ?? false);
+                self::assertTrue($verification['causal_effect_observed'] ?? false);
+                self::assertTrue($verification['benign_control_passed'] ?? false);
+                self::assertSame('compose', $stack['strategy'] ?? null);
+                self::assertStringContainsString('[1]', $affected);
+                self::assertStringContainsString('[2]', $affected);
+                match ($family) {
+                    'os-command-execution' => self::assertStringContainsString('id%20%3E%20', $proofCommand),
+                    'code-execution' => self::assertStringContainsString('callable canary:', $proofOutput),
+                    'local-file-inclusion' => self::assertStringContainsString('include canary:', $proofOutput),
+                    'server-side-request-forgery' => self::assertStringContainsString('callback canary:', $proofOutput),
+                    default => self::fail('Unexpected Psalm online family'),
+                };
+                if ($family === 'os-command-execution') {
+                    self::assertStringContainsString('id output: uid=', $proofOutput);
+                }
                 self::assertTrue($finding['fix']['proven'] ?? false);
                 self::assertTrue($finding['fix']['attack_blocked'] ?? false);
                 self::assertTrue($finding['fix']['benign_control_passed'] ?? false);

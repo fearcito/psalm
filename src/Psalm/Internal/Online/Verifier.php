@@ -152,14 +152,13 @@ final class Verifier
                 $attackResponse = $this->request($stack->port, $method, $path, $attack, $input);
                 $attackSinkReached = $this->awaitFile($sinkMarker);
                 $attackMarkerSize = $attackSinkReached ? (int) filesize($sinkMarker) : 0;
-                $effectObserved = match ($family) {
-                    'os-command-execution', 'code-execution', 'local-file-inclusion' => $this->awaitContent(
-                        $canary,
-                        $nonce,
-                    ),
-                    'server-side-request-forgery' => $this->awaitContent($callbackLog, '/' . $nonce),
-                    default => false,
-                };
+                [$effectObserved, $effectDetail] = $this->observeEffect(
+                    $family,
+                    $canary,
+                    $callbackLog,
+                    $nonce,
+                    $input,
+                );
 
                 $controlResponse = $this->request($stack->port, $method, $path, $control, $input);
                 $controlSinkReached = $this->awaitGrowth($sinkMarker, $attackMarkerSize);
@@ -181,6 +180,7 @@ final class Verifier
                     $attackSinkReached,
                     $effectObserved,
                     $controlPassed,
+                    $effectDetail,
                 );
 
                 $verification = [
@@ -242,7 +242,7 @@ final class Verifier
             'os-command-execution' => [
                 [$key => self::encodeInput(
                     $input,
-                    'hello;printf ' . self::shellQuote($nonce) . ' > ' . self::shellQuote($canary),
+                    'hello;id > ' . self::shellQuote($canary) . ';#',
                 )],
                 [$key => self::encodeInput($input, 'hello')],
             ],
@@ -396,11 +396,12 @@ final class Verifier
         bool $sinkReached,
         bool $effectObserved,
         bool $controlPassed,
+        ?string $effectDetail,
     ): string {
         $responseLines = preg_split('/\r?\n/', $response, 2);
         $status = $responseLines === false ? '' : trim($responseLines[0]);
         $effect = match ($family) {
-            'os-command-execution' => 'nonce-bound command canary observed',
+            'os-command-execution' => 'read-only id command output observed',
             'code-execution' => 'nonce-bound callable canary observed',
             'local-file-inclusion' => 'nonce-bound include canary observed',
             'server-side-request-forgery' => 'nonce-bound loopback callback observed',
@@ -413,6 +414,16 @@ final class Verifier
         }
         $lines[] = '[psalm-online] exact sink ' . $location . ': ' . ($sinkReached ? 'reached' : 'not reached');
         $lines[] = '[psalm-online] causal effect: ' . ($effectObserved ? $effect : 'not observed');
+        if ($effectObserved && $effectDetail !== null) {
+            $label = match ($family) {
+                'os-command-execution' => 'id output',
+                'code-execution' => 'callable canary',
+                'local-file-inclusion' => 'include canary',
+                'server-side-request-forgery' => 'callback canary',
+                default => 'proof detail',
+            };
+            $lines[] = '[psalm-online] ' . $label . ': ' . $effectDetail;
+        }
         $lines[] = '[psalm-online] benign control: ' . ($controlPassed ? 'reached the same sink' : 'failed');
 
         return implode("\n", $lines);
@@ -567,6 +578,56 @@ final class Verifier
             delay(0.025);
         } while (microtime(true) < $deadline);
         return false;
+    }
+
+    private function awaitCommandIdentity(string $path): ?string
+    {
+        $deadline = microtime(true) + 1.0;
+        do {
+            if (file_exists($path)) {
+                $content = file_get_contents($path);
+                if (is_string($content)) {
+                    $identity = trim($content);
+                    if (strlen($identity) <= 1_000
+                        && preg_match(
+                            '/^uid=\d+(?:\([^\r\n)]*\))?\s+gid=\d+(?:\([^\r\n)]*\))?(?:\s+groups=.*)?$/',
+                            $identity,
+                        ) === 1
+                    ) {
+                        return $identity;
+                    }
+                }
+            }
+            delay(0.025);
+        } while (microtime(true) < $deadline);
+        return null;
+    }
+
+    /**
+     * @param array<string, mixed> $input
+     * @return array{bool, string|null}
+     */
+    private function observeEffect(
+        string $family,
+        string $canary,
+        string $callbackLog,
+        string $nonce,
+        array $input,
+    ): array {
+        if ($family === 'os-command-execution') {
+            $identity = $this->awaitCommandIdentity($canary);
+            return [$identity !== null, $identity];
+        }
+        if ($family === 'code-execution' || $family === 'local-file-inclusion') {
+            $observed = $this->awaitContent($canary, $nonce);
+            return [$observed, $observed ? $nonce : null];
+        }
+        if ($family === 'server-side-request-forgery') {
+            $callback = '/' . $nonce . self::urlSuffix($input);
+            $observed = $this->awaitContent($callbackLog, '/' . $nonce);
+            return [$observed, $observed ? $callback : null];
+        }
+        return [false, null];
     }
 
     private function awaitGrowth(string $path, int $previousSize): bool
