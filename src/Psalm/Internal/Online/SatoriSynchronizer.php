@@ -30,6 +30,8 @@ use const JSON_UNESCAPED_SLASHES;
 /** @internal */
 final class SatoriSynchronizer
 {
+    private const SNAPSHOT_FORMAT = 'psalm-online-satori-v2';
+
     public function __construct(private readonly ProcessRunner $processRunner)
     {
     }
@@ -394,7 +396,10 @@ final class SatoriSynchronizer
             ]);
         }
         sort($evidence);
-        return hash('sha256', $repository . "\n" . implode("\n", $evidence));
+        return hash(
+            'sha256',
+            self::SNAPSHOT_FORMAT . "\n" . $repository . "\n" . implode("\n", $evidence),
+        );
     }
 
     /**
