@@ -185,6 +185,10 @@ class Reconciler
 
             $cloned_referenceds = [];
             foreach ($existing_references as $reference => $referenced) {
+                if (!isset($old_existing_types[$referenced]) && isset($old_existing_types[$reference])) {
+                    // A loop may forget a dynamic offset while retaining the variable bound to its slot.
+                    $old_existing_types[$referenced] = $old_existing_types[$reference];
+                }
                 if (!isset($cloned_referenceds[$referenced])) {
                     $existing_types[$referenced] = $old_existing_types[$referenced];
                     $cloned_referenceds[$referenced] = true;

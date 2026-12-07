@@ -7,6 +7,7 @@ namespace Psalm\Tests;
 use Closure;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Psalm\Internal\Type\Comparator\AtomicTypeComparator;
+use Psalm\Internal\Type\Comparator\ObjectComparator;
 use Psalm\Internal\Type\Comparator\TypeComparisonResult;
 use Psalm\Internal\Type\Comparator\UnionTypeComparator;
 use Psalm\Internal\Type\TypeTokenizer;
@@ -25,6 +26,8 @@ use Psalm\Type\Atomic\TNonEmptyLowercaseString;
 use Psalm\Type\Atomic\TNonEmptyNonspecificLiteralString;
 use Psalm\Type\Atomic\TNonEmptyString;
 use Psalm\Type\Atomic\TNonFalsyString;
+use Psalm\Type\Atomic\TNamedObject;
+use Psalm\Type\Atomic\TObject;
 use Psalm\Type\Atomic\TNumericString;
 use Psalm\Type\Atomic\TPropertiesOf;
 use Psalm\Type\Atomic\TSingleLetter;
@@ -56,6 +59,29 @@ final class TypeComparatorTest extends TestCase
                 $type_2,
             ),
         );
+    }
+
+    public function testObjectBoundInAnIntersectionIsComparedAsObject(): void
+    {
+        $class = self::class;
+        $input = new TNamedObject($class, extra_types: [
+            'object' => new TObject(),
+        ]);
+
+        $this->assertTrue(ObjectComparator::isShallowlyContainedBy(
+            $this->project_analyzer->getCodebase(),
+            $input,
+            new TNamedObject($class),
+            false,
+            null,
+        ));
+        $this->assertTrue(ObjectComparator::isShallowlyContainedBy(
+            $this->project_analyzer->getCodebase(),
+            new TNamedObject($class),
+            $input,
+            false,
+            null,
+        ));
     }
 
     public function testDecompositionRestrictsMixedArrayKeys(): void

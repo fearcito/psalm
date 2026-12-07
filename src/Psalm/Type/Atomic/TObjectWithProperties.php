@@ -35,7 +35,7 @@ final class TObjectWithProperties extends TObject
      *
      * @param array<string|int, Union> $properties
      * @param array<lowercase-string, string> $methods
-     * @param array<string, TNamedObject|TTemplateParam|TIterable|TObjectWithProperties|TCallableObject> $extra_types
+     * @param array<string, TNamedObject|TTemplateParam|TIterable|TObjectWithProperties|TCallableObject|TObject> $extra_types
      * @param array<string|int, Union> $narrowed_from the declared type of each property that a condition narrowed
      */
     public function __construct(

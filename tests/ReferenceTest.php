@@ -1638,6 +1638,56 @@ final class ReferenceTest extends TestCase
                     '$reference2===' => 'array{id: 2}',
                 ],
             ],
+            'referenceToDynamicArrayOffsetSurvivesLoopReconciliation' => [
+                'code' => <<<'PHP'
+                    <?php
+
+                    /** @return array{reg_no: string}|null */
+                    function normalizeCandidate(mixed $candidate): ?array {
+                        return is_string($candidate) ? ['reg_no' => $candidate] : null;
+                    }
+
+                    /**
+                     * @param array<string, mixed> $store
+                     * @param list<mixed> $candidates
+                     * @return array<string, mixed>
+                     */
+                    function addCandidates(array $store, string $examId, array $candidates): array {
+                        if (!isset($store['exams'][$examId])) {
+                            return $store;
+                        }
+
+                        $exam = &$store['exams'][$examId];
+                        $existing = [];
+
+                        foreach ($candidates as $candidate) {
+                            $normalized = normalizeCandidate($candidate);
+                            if ($normalized === null) {
+                                continue;
+                            }
+                            if (isset($existing[$normalized['reg_no']])) {
+                                continue;
+                            }
+
+                            $existing[$normalized['reg_no']] = true;
+                            $exam['students'][] = $normalized;
+                        }
+
+                        return $store;
+                    }
+
+                    $result = addCandidates(['exams' => ['exam' => ['students' => []]]], 'exam', ['candidate', 1]);
+                    PHP,
+                'assertions' => [
+                    '$result===' => 'array<string, mixed>',
+                ],
+                'ignored_issues' => [
+                    'MixedArrayAccess',
+                    'MixedArrayAssignment',
+                    'MixedAssignment',
+                ],
+                'php_version' => '8.0',
+            ],
             'parameterBoundToASuperglobalInABranchIsDefined' => [
                 'code' => '<?php
                     function f(?array $session = null): void {

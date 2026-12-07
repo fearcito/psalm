@@ -38,7 +38,7 @@ final class TClosure extends TNamedObject
      * @param list<FunctionLikeParameter> $params
      * @param array<string, bool> $byref_uses
      * @param CapabilitySet|Union $purity A capability set or a purity type (see {@see CallableTrait::$purity})
-     * @param array<string, TNamedObject|TTemplateParam|TIterable|TObjectWithProperties|TCallableObject> $extra_types
+     * @param array<string, TNamedObject|TTemplateParam|TIterable|TObjectWithProperties|TCallableObject|TObject> $extra_types
      * @param ?non-empty-lowercase-string $callable_id The id of the underlying function/method, when
      *                                        known (e.g. for a first-class callable `foo(...)`). It doesn't
      *                                        change how the type reads, but it keeps closures made from

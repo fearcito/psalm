@@ -25,7 +25,7 @@ final class TTemplateParam extends Atomic
     use HasIntersectionTrait;
 
     /**
-     * @param array<string, TNamedObject|TTemplateParam|TIterable|TObjectWithProperties> $extra_types
+     * @param array<string, TNamedObject|TTemplateParam|TIterable|TObjectWithProperties|TCallableObject|TObject> $extra_types
      */
     public function __construct(
         public string $param_name,

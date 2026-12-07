@@ -11,6 +11,7 @@ use Psalm\Type\Atomic\TCallableObject;
 use Psalm\Type\Atomic\TIterable;
 use Psalm\Type\Atomic\TMixed;
 use Psalm\Type\Atomic\TNamedObject;
+use Psalm\Type\Atomic\TObject;
 use Psalm\Type\Atomic\TObjectWithProperties;
 use Psalm\Type\Atomic\TTemplateParam;
 use Psalm\Type\Union;
@@ -29,8 +30,8 @@ use function substr;
 final class ObjectComparator
 {
     /**
-     * @param  TNamedObject|TTemplateParam|TIterable  $input_type_part
-     * @param  TNamedObject|TTemplateParam|TIterable  $container_type_part
+     * @param  TNamedObject|TTemplateParam|TIterable|TObject  $input_type_part
+     * @param  TNamedObject|TTemplateParam|TIterable|TObject  $container_type_part
      */
     public static function isShallowlyContainedBy(
         Codebase $codebase,
@@ -96,6 +97,8 @@ final class ObjectComparator
                 $intersection_container_type_lower = null;
             } elseif ($intersection_container_type instanceof TCallableObject) {
                 $intersection_container_type_lower = 'callable-object';
+            } elseif ($intersection_container_type instanceof TObject) {
+                $intersection_container_type_lower = 'object';
             } else {
                 $container_was_static = $intersection_container_type->is_static;
 
@@ -139,8 +142,8 @@ final class ObjectComparator
     }
 
     /**
-     * @param TNamedObject|TTemplateParam|TIterable  $type_part
-     * @return array<string, TNamedObject|TTemplateParam|TIterable|TObjectWithProperties|TCallableObject>
+     * @param TNamedObject|TTemplateParam|TIterable|TObject  $type_part
+     * @return array<string, TNamedObject|TTemplateParam|TIterable|TObjectWithProperties|TCallableObject|TObject>
      * @psalm-mutation-free
      */
     private static function getIntersectionTypes(Atomic $type_part): array
@@ -173,8 +176,8 @@ final class ObjectComparator
     }
 
     /**
-     * @param  TNamedObject|TTemplateParam|TIterable|TObjectWithProperties|TCallableObject  $intersection_input_type
-     * @param  TNamedObject|TTemplateParam|TIterable|TObjectWithProperties|TCallableObject  $intersection_container_type
+     * @param  TNamedObject|TTemplateParam|TIterable|TObjectWithProperties|TCallableObject|TObject  $intersection_input_type
+     * @param  TNamedObject|TTemplateParam|TIterable|TObjectWithProperties|TCallableObject|TObject  $intersection_container_type
      */
     private static function isIntersectionShallowlyContainedBy(
         Codebase $codebase,
@@ -277,6 +280,8 @@ final class ObjectComparator
             $intersection_input_type_lower = 'object';
         } elseif ($intersection_input_type instanceof TCallableObject) {
             $intersection_input_type_lower = 'callable-object';
+        } elseif ($intersection_input_type instanceof TObject) {
+            $intersection_input_type_lower = 'object';
         } else {
             $input_was_static = $intersection_input_type->is_static;
 
@@ -296,6 +301,10 @@ final class ObjectComparator
                 return false;
             }
 
+            return true;
+        }
+
+        if ($intersection_container_type_lower === 'object') {
             return true;
         }
 
