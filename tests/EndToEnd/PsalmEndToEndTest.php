@@ -673,6 +673,26 @@ final class PsalmEndToEndTest extends PsalmEndToEndTestCase
         }
     }
 
+    public function testAFileReportCanBeLimitedToIssueTypes(): void
+    {
+        $report = self::$tmpDir . '/report.json';
+
+        try {
+            $process = $this->runPsalmWithoutAnOutputFormat(
+                ['--report=' . $report, '--report-issues=InvalidReturnStatement'],
+                [],
+            );
+
+            self::assertSame(2, $process->getExitCode(), $process->getErrorOutput());
+            self::assertStringContainsString('InvalidReturnType', $process->getOutput());
+            $issues = json_decode((string) file_get_contents($report), true, 512, JSON_THROW_ON_ERROR);
+            self::assertIsArray($issues);
+            self::assertSame(['InvalidReturnStatement'], array_column($issues, 'type'));
+        } finally {
+            @unlink($report);
+        }
+    }
+
     /**
      * @param list<string> $args
      * @param array<string, string|false> $env

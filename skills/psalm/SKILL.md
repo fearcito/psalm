@@ -70,6 +70,8 @@ vendor/bin/psalm --no-progress --output-format=compact src/Foo.php src/Bar.php
 - Many issues: `--report=psalm.json` writes a JSON report next to the normal output, then
   `php scripts/summary.php psalm.json` prints counts per type and file; `--type=…`, `--file=…`,
   `--changed` narrow it down (see `--help`).
+- A focused artifact: add `--report-issues=IssueA,IssueB` to limit only the report file while analysis and
+  stdout continue to include every configured issue.
 - `vendor/bin/psalm --explain=IssueType` prints the issue's documentation: what it means and how to fix it.
   It also takes a shortcode (`--explain=83`) and needs no `psalm.xml`.
 - `SECURITY` lines come in the same run as type errors: taint findings (`Tainted*`, a source → sink path:

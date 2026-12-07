@@ -11,6 +11,7 @@ use function array_filter;
 use function assert;
 use function htmlspecialchars;
 use function implode;
+use function in_array;
 use function mb_ord;
 use function ord;
 use function preg_replace_callback;
@@ -79,6 +80,14 @@ abstract class Report
         protected int $mixed_expression_count = 1,
         protected int $total_expression_count = 1,
     ) {
+        $issue_types = $report_options->issue_types;
+        if ($issue_types !== null) {
+            $issues_data = array_filter(
+                $issues_data,
+                static fn(IssueData $issue_data): bool => in_array($issue_data->type, $issue_types, true),
+            );
+        }
+
         if (!$report_options->show_info) {
             $this->issues_data = array_filter(
                 $issues_data,

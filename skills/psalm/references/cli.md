@@ -34,7 +34,8 @@ the hard deadline. The JSON lists targets that were discovered but not admitted.
 | `github`, `sarif`, `checkstyle`, `junit`, `codeclimate`, … | CI integrations |
 
 `--report=FILE` writes a second report in the format of the file's extension (`.json`, `.sarif`,
-`checkstyle.xml`, …) next to the output on stdout; `scripts/summary.php` reads the JSON one.
+`checkstyle.xml`, …) next to the output on stdout; `scripts/summary.php` reads the JSON one. Add
+`--report-issues=IssueA,IssueB` to limit that file without filtering analysis or stdout.
 
 ## Cache and speed
 

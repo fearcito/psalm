@@ -18,6 +18,7 @@ use Psalm\Report\ReportOptions;
 use Psalm\Tests\Internal\Provider\FakeParserCacheProvider;
 use UnexpectedValueException;
 
+use function array_column;
 use function assert;
 use function file_get_contents;
 use function ini_set;
@@ -287,6 +288,56 @@ final class ReportOutputTest extends TestCase
             $report_options,
         );
         $this->assertIsArray(json_decode($report->create(), null, 512, JSON_THROW_ON_ERROR));
+    }
+
+    public function testReportCanBeLimitedToIssueTypes(): void
+    {
+        $issues_data = [
+            new IssueData(
+                IssueData::SEVERITY_ERROR,
+                1,
+                1,
+                'TaintedShell',
+                'Detected tainted shell code',
+                'somefile.php',
+                'somefile.php',
+                'shell_exec($input);',
+                '$input',
+                0,
+                6,
+                0,
+                19,
+                12,
+                18,
+            ),
+            new IssueData(
+                IssueData::SEVERITY_ERROR,
+                2,
+                2,
+                'UndefinedVariable',
+                'Cannot find referenced variable $input',
+                'somefile.php',
+                'somefile.php',
+                'echo $input;',
+                '$input',
+                20,
+                26,
+                20,
+                32,
+                6,
+                12,
+            ),
+        ];
+        $report_options = ProjectAnalyzer::getFileReportOptions(
+            [__DIR__ . '/test-report.json'],
+            true,
+            ['TaintedShell'],
+        )[0];
+        $report = new JsonReport($issues_data, [], $report_options);
+
+        $decoded = json_decode($report->create(), true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($decoded);
+        self::assertSame(['TaintedShell'], array_column($decoded, 'type'));
     }
 
     public function testSonarqubeReport(): void

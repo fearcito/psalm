@@ -11,6 +11,7 @@ use Psalm\Internal\Online\ProcessRunner;
 use Psalm\Internal\Online\RunDeadlineReached;
 use Psalm\Internal\Online\RunWindow;
 use Psalm\Internal\Online\SatoriSynchronizer;
+use Psalm\Internal\Online\Scanner;
 use Symfony\Component\Filesystem\Filesystem;
 
 use function array_column;
@@ -20,6 +21,7 @@ use function bin2hex;
 use function chmod;
 use function dirname;
 use function file_put_contents;
+use function glob;
 use function hash_file;
 use function is_array;
 use function is_string;
@@ -111,6 +113,43 @@ final class PsalmOnlineEndToEndTest extends TestCase
 
         $this->expectException(RunDeadlineReached::class);
         (new ProcessRunner($window))->run([PHP_BINARY, '-r', 'usleep(100000);'], __DIR__, 5);
+    }
+
+    public function testOnlineScannerWritesOnlySupportedIssuesToAReport(): void
+    {
+        $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnline-' . bin2hex(random_bytes(8));
+        $filesystem = new Filesystem();
+        $filesystem->mkdir($workspace);
+        $fakePsalm = $workspace . DIRECTORY_SEPARATOR . 'psalm.php';
+        file_put_contents($fakePsalm, <<<'PHP'
+        <?php
+        $report = null;
+        $issues = null;
+        foreach ($argv as $argument) {
+            if (str_starts_with($argument, '--report=')) {
+                $report = substr($argument, strlen('--report='));
+            } elseif (str_starts_with($argument, '--report-issues=')) {
+                $issues = substr($argument, strlen('--report-issues='));
+            }
+        }
+        if (!in_array('--output-format=count', $argv, true)
+            || $issues !== 'TaintedShell,TaintedCallable,TaintedInclude,TaintedSSRF'
+            || !is_string($report)
+        ) {
+            fwrite(STDERR, 'The scanner did not request a bounded report');
+            exit(3);
+        }
+        file_put_contents($report, "[]\n");
+        echo "TaintedShell: 0\n";
+        PHP);
+
+        try {
+            $scanner = new Scanner(new ProcessRunner(), $fakePsalm, 5);
+            self::assertSame([], $scanner->scan($workspace));
+            self::assertSame([], glob($workspace . DIRECTORY_SEPARATOR . '.psalm-online-report-*.json'));
+        } finally {
+            $filesystem->remove($workspace);
+        }
     }
 
     public function testOnlineExploitsAndFixesAllFourFamilies(): void

@@ -17,6 +17,9 @@ final class ReportOptions
 
     public bool $show_info = true;
 
+    /** @var list<non-empty-string>|null */
+    public ?array $issue_types = null;
+
     /**
      * @var Report::TYPE_*
      */

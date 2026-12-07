@@ -330,12 +330,16 @@ final class ProjectAnalyzer
     }
 
     /**
-     * @param  array<string>  $report_file_paths
+     * @param array<string> $report_file_paths
+     * @param list<non-empty-string>|null $issue_types
      * @return list<ReportOptions>
      * @psalm-pure
      */
-    public static function getFileReportOptions(array $report_file_paths, bool $show_info = true): array
-    {
+    public static function getFileReportOptions(
+        array $report_file_paths,
+        bool $show_info = true,
+        ?array $issue_types = null,
+    ): array {
         $report_options = [];
 
         $mapping = Report::getMapping();
@@ -347,6 +351,7 @@ final class ProjectAnalyzer
 
                     $o->format = $type;
                     $o->show_info = $show_info;
+                    $o->issue_types = $issue_types;
                     $o->output_path = $report_file_path;
                     $o->use_color = false;
                     $report_options[] = $o;

@@ -12,6 +12,7 @@ use function array_keys;
 use function array_slice;
 use function array_unique;
 use function array_values;
+use function bin2hex;
 use function count;
 use function file_exists;
 use function file_get_contents;
@@ -27,15 +28,19 @@ use function max;
 use function min;
 use function preg_match;
 use function preg_match_all;
+use function preg_split;
+use function random_bytes;
 use function realpath;
 use function rename;
 use function sort;
 use function str_contains;
+use function str_pad;
 use function str_replace;
 use function str_starts_with;
 use function strlen;
 use function substr;
 use function trim;
+use function unlink;
 
 use const JSON_THROW_ON_ERROR;
 use const PHP_BINARY;
@@ -74,6 +79,7 @@ final class Scanner
         $hiddenComposer = $root . '/.psalm-online-composer.json';
         $autoload = $root . '/vendor/autoload.php';
         $hiddenAutoload = $root . '/vendor/.psalm-online-autoload.php';
+        $report = $root . '/.psalm-online-report-' . bin2hex(random_bytes(8)) . '.json';
         $composerHidden = file_exists($composer);
         $autoloadHidden = file_exists($autoload);
         if ($composerHidden && !rename($composer, $hiddenComposer)) {
@@ -97,29 +103,39 @@ final class Scanner
                     '--no-progress',
                     '--no-suggestions',
                     '--security-analysis',
-                    '--output-format=json',
+                    '--output-format=count',
+                    '--report=' . $report,
+                    '--report-issues=' . implode(',', array_keys(self::FAMILIES)),
                 ],
                 $root,
                 $this->timeout,
             );
+            $reportJson = file_exists($report) ? file_get_contents($report) : false;
         } finally {
+            $reportRemoved = !file_exists($report) || unlink($report);
             if ($autoloadHidden && !rename($hiddenAutoload, $autoload)) {
                 throw new RuntimeException('Could not restore the project Composer autoloader after the scan');
             }
             if ($composerHidden && !rename($hiddenComposer, $composer)) {
                 throw new RuntimeException('Could not restore composer.json after the isolated scan');
             }
+            if (!$reportRemoved) {
+                throw new RuntimeException('Could not remove the temporary Psalm online report');
+            }
         }
 
         if ($result->exitCode !== 0 && $result->exitCode !== 2) {
             throw new RuntimeException('Psalm scan failed: ' . trim($result->stderr . "\n" . $result->stdout));
         }
+        if (!is_string($reportJson)) {
+            throw new RuntimeException('Psalm did not write its JSON report');
+        }
 
         try {
             /** @var mixed $decoded */
-            $decoded = json_decode($result->stdout, true, 512, JSON_THROW_ON_ERROR);
+            $decoded = json_decode($reportJson, true, 512, JSON_THROW_ON_ERROR);
         } catch (JsonException $e) {
-            throw new RuntimeException('Psalm did not return JSON: ' . trim($result->stdout), 0, $e);
+            throw new RuntimeException('Psalm wrote invalid JSON: ' . trim($reportJson), 0, $e);
         }
         if (!is_array($decoded)) {
             throw new RuntimeException('Psalm returned an unexpected JSON report');

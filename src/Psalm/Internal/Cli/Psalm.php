@@ -50,12 +50,14 @@ use function array_merge;
 use function array_search;
 use function array_slice;
 use function array_sum;
+use function array_unique;
 use function array_values;
 use function chdir;
 use function count;
 use function ctype_digit;
 use function defined;
 use function dirname;
+use function explode;
 use function extension_loaded;
 use function file_exists;
 use function file_get_contents;
@@ -159,6 +161,7 @@ final class Psalm
         'output-format:',
         'plugin:',
         'report:',
+        'report-issues:',
         'report-show-info::',
         'root:',
         'set-baseline::',
@@ -421,6 +424,8 @@ final class Psalm
             $report_file_paths = [$report_file_paths];
         }
 
+        $report_issue_types = self::parseReportIssueTypes($options, $report_file_paths);
+
         $project_analyzer = ProjectBootstrap::createProjectAnalyzer(
             $options,
             $config,
@@ -431,6 +436,7 @@ final class Psalm
                 isset($options['report-show-info'])
                     ? $options['report-show-info'] !== 'false' && $options['report-show-info'] !== '0'
                     : true,
+                $report_issue_types,
             ),
             $threads,
             $scanThreads,
@@ -604,6 +610,38 @@ final class Psalm
 
         fwrite(STDERR, '--min-type-coverage expects a percentage from 0 to 100 with at most two decimals' . PHP_EOL);
         exit(1);
+    }
+
+    /**
+     * @param list<string> $report_file_paths
+     * @return list<non-empty-string>|null
+     */
+    private static function parseReportIssueTypes(array $options, array $report_file_paths): ?array
+    {
+        if (!isset($options['report-issues'])) {
+            return null;
+        }
+
+        if ($report_file_paths === []) {
+            fwrite(STDERR, '--report-issues requires --report' . PHP_EOL);
+            exit(1);
+        }
+
+        if (!is_string($options['report-issues'])) {
+            fwrite(STDERR, 'Only one --report-issues can be given' . PHP_EOL);
+            exit(1);
+        }
+
+        $issue_types = array_values(array_unique(array_filter(
+            array_map(trim(...), explode(',', $options['report-issues'])),
+            static fn(string $issue_type): bool => $issue_type !== '',
+        )));
+        if ($issue_types === []) {
+            fwrite(STDERR, '--report-issues expects a comma-separated list of issue types' . PHP_EOL);
+            exit(1);
+        }
+
+        return $issue_types;
     }
 
     /**
@@ -1529,6 +1567,9 @@ final class Psalm
             --report=PATH
                 The path where to output report file. The output format is based on the file extension.
                 (Currently supported formats: $reportFormats)
+
+            --report-issues=ISSUE1,ISSUE2
+                Limit report files to the listed issue types. Analysis and stdout are not filtered.
 
             --report-show-info[=BOOLEAN]
                 Whether the report should include non-errors in its output (defaults to true)

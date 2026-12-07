@@ -30,6 +30,9 @@ An explicit `--output-format` always wins, and `--report=FILE` is not affected:
 ./vendor/bin/psalm --output-format=console
 ```
 
+Use `--report-issues=InvalidReturnType,PossiblyNullReference` with `--report=FILE` to keep only those issue
+types in the report file. Psalm still analyzes and prints every configured issue on stdout.
+
 ## Explaining an issue
 
 `--explain` prints the documentation of an issue: what it means, an example and how to fix it. It takes an issue type, a shortcode (the number in the `https://psalm.dev/083` link behind each reported issue) or a psalm.dev link, works offline and needs no config file:
