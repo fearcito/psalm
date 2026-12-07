@@ -19,6 +19,7 @@ use function ctype_space;
 use function fclose;
 use function feof;
 use function file_exists;
+use function file_get_contents;
 use function file_put_contents;
 use function fopen;
 use function fread;
@@ -60,8 +61,16 @@ final class Scanner
     private const FAMILIES = [
         'TaintedShell' => 'os-command-execution',
         'TaintedCallable' => 'code-execution',
+        'TaintedEval' => 'php-code-injection',
         'TaintedInclude' => 'local-file-inclusion',
         'TaintedSSRF' => 'server-side-request-forgery',
+        'TaintedFile' => 'path-traversal',
+        'TaintedSql' => 'sql-injection',
+        'TaintedNosql' => 'nosql-injection',
+        'TaintedHtml' => 'cross-site-scripting',
+        'TaintedHtmlAttribute' => 'cross-site-scripting',
+        'TaintedUrlScheme' => 'cross-site-scripting',
+        'TaintedUnserialize' => 'unsafe-deserialization',
     ];
 
     public function __construct(
@@ -162,6 +171,7 @@ final class Scanner
             $input['encoding'] = self::inputEncoding($issue);
             $input['required_cookies'] = self::requiredCookies($root, $input['endpoint_file']);
             $input['sink_suffix'] = self::sinkSuffix($issue);
+            $input['sink_api'] = self::sinkName($issue);
             $input['required_url_suffix'] = self::requiredUrlSuffix($root, $input['endpoint_file']);
             $input = [...$input, ...self::requestShape($root, $input)];
             $file = self::relativePath($root, (string) ($issue['file_path'] ?? $issue['file_name'] ?? ''));
@@ -466,12 +476,24 @@ final class Scanner
         $pattern = match ($issue['type'] ?? null) {
             'TaintedShell' => '/\b(exec|system|shell_exec|passthru|popen|proc_open)\s*\(/i',
             'TaintedCallable' => '/\b(call_user_func(?:_array)?)\s*\(/i',
+            'TaintedEval' => '/\b(eval|assert|create_function)\s*\(/i',
             'TaintedInclude' => '/\b(include|include_once|require|require_once)\b/i',
             'TaintedSSRF' => '/\b(curl_init|curl_setopt|file_get_contents|fsockopen|stream_socket_client)\s*\(/i',
+            'TaintedFile' => '/\b(file_get_contents|file_put_contents|fopen|unlink|copy|file|link|mkdir'
+                . '|move_uploaded_file|readfile|rename|rmdir|symlink|touch|glob|scandir|opendir'
+                . '|highlight_file|show_source)\s*\(/i',
+            'TaintedSql' => '/\b(mysqli_query|mysqli_real_query|mysqli_multi_query|pg_exec|pg_query'
+                . '|pg_send_query)\s*\(|->\s*(query|querySingle|exec|prepare|real_query|multi_query)\s*\(/i',
+            'TaintedUnserialize' => '/\b(unserialize|igbinary_unserialize)\s*\(/i',
+            'TaintedHtml', 'TaintedHtmlAttribute', 'TaintedUrlScheme' => '/\b(echo|print)\b/i',
             default => null,
         };
-        if ($pattern !== null && preg_match($pattern, $snippet, $matches) === 1 && isset($matches[1])) {
-            return $matches[1];
+        if ($pattern !== null && preg_match($pattern, $snippet, $matches) === 1) {
+            foreach (array_slice($matches, 1) as $match) {
+                if ($match !== '') {
+                    return $match;
+                }
+            }
         }
 
         return is_string($issue['type'] ?? null) ? $issue['type'] : 'security sink';
@@ -811,8 +833,14 @@ XML
         return match ($family) {
             'os-command-execution' => 'OS command execution from request input',
             'code-execution' => 'Code execution from an attacker-controlled callable or expression',
+            'php-code-injection' => 'PHP code injection from request input',
             'local-file-inclusion' => 'Local file inclusion from request input',
             'server-side-request-forgery' => 'Server-side request forgery from request input',
+            'path-traversal' => 'Arbitrary filesystem access from request input',
+            'sql-injection' => 'SQL injection from request input',
+            'nosql-injection' => 'NoSQL query injection from request input',
+            'cross-site-scripting' => 'Cross-site scripting from request input',
+            'unsafe-deserialization' => 'PHP object injection from unsafe deserialization',
         };
     }
 }

@@ -78,9 +78,10 @@ vendor/bin/psalm --no-progress --output-format=compact src/Foo.php src/Bar.php
   [references/taint.md](references/taint.md)) and unsafe calls (`WeakHash`, `InsecureCookie`, …, fixed as
   `--explain` says).
 - `vendor/bin/psalm online --repo=PATH` makes a private checkout, dynamically verifies supported exploitable
-  `TaintedShell`, `TaintedCallable`, `TaintedInclude`, and `TaintedSSRF` paths, and emits only patches that pass an
-  exploit/fix/restore proof sandwich. `--satori-sync` publishes only findings with both a reproduced exploit and
-  a proven fix. Its stdout is `psalm-online/v1` JSON; see [references/cli.md](references/cli.md). Bound discovery with
+  command, callable, eval, include, SSRF, file, SQL, NoSQL, XSS, URL-scheme, and deserialization paths. It emits only
+  patches that pass an exploit/fix/restore proof sandwich; some dynamically verified families do not yet have a
+  generic fix operator. `--satori-sync` publishes only findings with both a reproduced exploit and a proven fix. Its
+  stdout is `psalm-online/v1` JSON; see [references/cli.md](references/cli.md). Bound discovery with
   `--run-minutes=N --run-drain-minutes=M`; the total includes the drain, and Psalm stops admitting repositories when
   the drain starts. Use `--static-only` when the scanner has no isolated Docker daemon. Only a `completed` report
   exits `0`; private diagnostics and process logs stay under the run directory. Production defaults use two

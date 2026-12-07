@@ -1266,7 +1266,8 @@ PHP);
             }
         }
         if (!in_array('--output-format=count', $argv, true)
-            || $issues !== 'TaintedShell,TaintedCallable,TaintedInclude,TaintedSSRF'
+            || $issues !== 'TaintedShell,TaintedCallable,TaintedEval,TaintedInclude,TaintedSSRF,TaintedFile,'
+                . 'TaintedSql,TaintedNosql,TaintedHtml,TaintedHtmlAttribute,TaintedUrlScheme,TaintedUnserialize'
             || !is_string($report)
         ) {
             fwrite(STDERR, 'The scanner did not request a bounded report');
@@ -1432,8 +1433,8 @@ PHP);
             self::assertIsArray($decoded);
             self::assertSame('psalm-online/v1', $decoded['schema'] ?? null);
             self::assertSame('completed', $decoded['status'] ?? null);
-            self::assertSame(5, $decoded['summary']['static_findings'] ?? null);
-            self::assertSame(5, $decoded['summary']['exploited'] ?? null);
+            self::assertSame(6, $decoded['summary']['static_findings'] ?? null);
+            self::assertSame(6, $decoded['summary']['exploited'] ?? null);
             self::assertSame(5, $decoded['summary']['proven_fixes'] ?? null);
             self::assertSame([], $decoded['repository_errors'] ?? null);
 
@@ -1465,6 +1466,7 @@ PHP);
                 'code-execution',
                 'local-file-inclusion',
                 'os-command-execution',
+                'path-traversal',
                 'server-side-request-forgery',
             ], $families);
 
@@ -1516,6 +1518,7 @@ PHP);
                     'os-command-execution' => self::assertStringContainsString('id >', $proofCommand),
                     'code-execution' => self::assertStringContainsString('psalm_online_callable_', $proofCommand),
                     'local-file-inclusion' => self::assertStringContainsString('/psalm-online-proof/include-', $proofCommand),
+                    'path-traversal' => self::assertStringContainsString('/etc/passwd', $proofCommand),
                     'server-side-request-forgery' => self::assertStringContainsString(
                         'http://psalm-online-callback:8080/',
                         $proofCommand,
@@ -1526,18 +1529,127 @@ PHP);
                     self::assertStringContainsString('uid=', $proofOutput);
                     self::assertStringContainsString('gid=', $proofOutput);
                 }
-                self::assertTrue($finding['fix']['proven'] ?? false);
-                self::assertTrue($finding['fix']['attack_blocked'] ?? false);
-                self::assertTrue($finding['fix']['benign_control_passed'] ?? false);
-                self::assertTrue($finding['fix']['restored_reproduction'] ?? false);
-                self::assertNotSame('', $finding['fix']['patch'] ?? '');
-                self::assertNotSame('', $finding['fix']['operator'] ?? '');
+                if ($family === 'path-traversal') {
+                    self::assertFalse($finding['fix']['available'] ?? true);
+                    self::assertFalse($finding['fix']['proven'] ?? true);
+                    self::assertSame('no-compatible-operator', $finding['fix']['reason'] ?? null);
+                } else {
+                    self::assertTrue($finding['fix']['proven'] ?? false);
+                    self::assertTrue($finding['fix']['attack_blocked'] ?? false);
+                    self::assertTrue($finding['fix']['benign_control_passed'] ?? false);
+                    self::assertTrue($finding['fix']['restored_reproduction'] ?? false);
+                    self::assertNotSame('', $finding['fix']['patch'] ?? '');
+                    self::assertNotSame('', $finding['fix']['operator'] ?? '');
+                }
             }
 
             foreach ($originalHashes as $file => $hash) {
                 self::assertSame($hash, hash_file('sha256', $source . DIRECTORY_SEPARATOR . $file));
             }
             self::assertSame('', $process->getErrorOutput());
+        } finally {
+            $filesystem->remove($workspace);
+        }
+    }
+
+    public function testOnlineExploitsPriorityHighRiskFamilies(): void
+    {
+        $fixture = __DIR__ . '/../fixtures/PsalmOnlinePriority';
+        $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnlinePriority-'
+            . bin2hex(random_bytes(8));
+        $source = $workspace . DIRECTORY_SEPARATOR . 'source';
+        $output = $source . DIRECTORY_SEPARATOR . 'runs' . DIRECTORY_SEPARATOR . 'psalm-online';
+        $filesystem = new Filesystem();
+        $filesystem->mirror($fixture, $source);
+
+        try {
+            $process = self::newProcess(
+                [
+                    PHP_BINARY,
+                    $this->psalm,
+                    'online',
+                    '--repo=' . $source,
+                    '--out=' . $output,
+                    '--limit=1',
+                    '--no-fix',
+                    '--no-progress',
+                ],
+                dirname($this->psalm),
+                self::agentEnvVarsToUnset(),
+            );
+            $process->setTimeout(1_800);
+            $process->mustRun();
+
+            /** @var mixed $decoded */
+            $decoded = json_decode($process->getOutput(), true, 512, JSON_THROW_ON_ERROR);
+            self::assertIsArray($decoded);
+            self::assertSame([], $decoded['repository_errors'] ?? null);
+
+            $runs = glob($output . DIRECTORY_SEPARATOR . 'runs' . DIRECTORY_SEPARATOR . '*');
+            self::assertIsArray($runs);
+            self::assertCount(1, $runs);
+            /** @var mixed $private */
+            $private = json_decode(
+                (string) file_get_contents($runs[0] . DIRECTORY_SEPARATOR . 'run.json'),
+                true,
+                512,
+                JSON_THROW_ON_ERROR,
+            );
+            self::assertIsArray($private);
+            $rawFindings = $private['findings'] ?? null;
+            self::assertIsArray($rawFindings);
+            /** @var array<string, list<array<string, mixed>>> $byType */
+            $byType = [];
+            foreach (array_filter($rawFindings, is_array(...)) as $finding) {
+                if (is_string($finding['issue_type'] ?? null)) {
+                    $byType[$finding['issue_type']][] = $finding;
+                }
+            }
+
+            foreach ([
+                'TaintedFile',
+                'TaintedSql',
+                'TaintedEval',
+                'TaintedHtml',
+                'TaintedHtmlAttribute',
+                'TaintedUrlScheme',
+                'TaintedUnserialize',
+                'TaintedNosql',
+            ] as $type) {
+                self::assertArrayHasKey($type, $byType, 'Scanner did not retain ' . $type);
+                self::assertNotSame([], array_filter(
+                    $byType[$type],
+                    static fn(array $finding): bool => ($finding['verification']['exploited'] ?? false) === true,
+                ), $type . ' did not produce a causally verified exploit');
+            }
+
+            self::assertCount(3, array_filter(
+                $byType['TaintedFile'],
+                static fn(array $finding): bool => ($finding['verification']['exploited'] ?? false) === true,
+            ));
+            foreach (['TaintedSql', 'TaintedNosql'] as $type) {
+                $exploited = array_values(array_filter(
+                    $byType[$type],
+                    static fn(array $finding): bool => ($finding['verification']['exploited'] ?? false) === true,
+                ));
+                $proof = self::onlineProofOutput($exploited);
+                self::assertStringContainsString('differs from negative control', $proof);
+            }
+            $unserialize = array_values(array_filter(
+                $byType['TaintedUnserialize'],
+                static fn(array $finding): bool => ($finding['verification']['exploited'] ?? false) === true,
+            ));
+            $unserializeProof = self::onlineProofOutput($unserialize);
+            self::assertMatchesRegularExpression('/object:(?:stdClass|PsalmOnlineObject_)/', $unserializeProof);
+            self::assertCount(2, $unserialize);
+            foreach (['TaintedHtml', 'TaintedHtmlAttribute', 'TaintedUrlScheme'] as $type) {
+                $exploited = array_values(array_filter(
+                    $byType[$type],
+                    static fn(array $finding): bool => ($finding['verification']['exploited'] ?? false) === true,
+                ));
+                $proof = self::onlineProofOutput($exploited);
+                self::assertStringContainsString('/xss-', $proof);
+            }
         } finally {
             $filesystem->remove($workspace);
         }
@@ -1772,6 +1884,20 @@ PHP);
         $declaredFailure = $stack['declared_launch_failure'] ?? null;
         self::assertIsString($declaredFailure);
         self::assertStringContainsString('stopped during startup', $declaredFailure);
+    }
+
+    /** @param list<array<array-key, mixed>> $findings */
+    private static function onlineProofOutput(array $findings): string
+    {
+        $finding = $findings[0] ?? null;
+        self::assertIsArray($finding);
+        $verification = $finding['verification'] ?? null;
+        self::assertIsArray($verification);
+        $proof = $verification['proof'] ?? null;
+        self::assertIsArray($proof);
+        $output = $proof['stdout'] ?? null;
+        self::assertIsString($output);
+        return $output;
     }
 
     /** @return array{finding: array<array-key, mixed>, events: string, dockerfile: string} */

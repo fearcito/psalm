@@ -7,10 +7,11 @@ Run Psalm on the PHP version CI uses: a Psalm installed in a tool directory (`to
 
 ## Online exploit and fix verification
 
-`vendor/bin/psalm online --repo=PATH` scans a private copy, verifies supported security findings with causal
-canaries and benign controls, synthesizes a deterministic fix, and retains it only when the attack is blocked,
-the control still works, and restoring the original reproduces the exploit. It currently supports OS command
-execution, attacker-controlled callable execution, local file inclusion, and SSRF.
+`vendor/bin/psalm online --repo=PATH` scans a private copy and verifies supported security findings with causal
+canaries and benign controls. It covers OS command execution, attacker-controlled callables, PHP code injection,
+local file inclusion, SSRF, filesystem access, SQL and NoSQL injection, HTML/attribute/URL-scheme XSS, and PHP object
+injection. When a deterministic fix operator exists, Psalm emits its patch only when the attack is blocked, the
+control still works, and restoring the original reproduces the exploit.
 
 Use repeated `--repo`, `--repos-file`, or GitHub discovery with `--since=72h --limit=20`. `--out` selects the
 durable private artifact root; `--no-fix` only verifies; `--no-progress` keeps stderr empty. Stdout and `report.json`

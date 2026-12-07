@@ -1091,11 +1091,8 @@ final class Online
                 && $fixedProof['benign_control_passed'] === true
                 && $restoredProof['exploited'] === true;
 
-            if ($proven && file_put_contents($file, $fixed) === false) {
-                throw new RuntimeException('Could not retain the proven fix in the checkout');
-            }
-            if (!$proven) {
-                file_put_contents($file, $original);
+            if (file_put_contents($file, $original) === false) {
+                throw new RuntimeException('Could not restore source after proving the candidate fix');
             }
 
             $relativeFile = $finding['file'] ?? null;

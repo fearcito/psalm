@@ -24,6 +24,7 @@ use function array_key_first;
 use function array_keys;
 use function array_slice;
 use function array_values;
+use function base64_encode;
 use function basename;
 use function bin2hex;
 use function count;
@@ -78,6 +79,7 @@ use const T_TRAIT;
 final class StackLauncher
 {
     private readonly LocalMutex $runtimeImageMutex;
+    private readonly LocalMutex $browserImageMutex;
 
     public function __construct(
         private readonly ProcessRunner $processRunner,
@@ -85,6 +87,60 @@ final class StackLauncher
         private readonly int $launchTimeout,
     ) {
         $this->runtimeImageMutex = new LocalMutex();
+        $this->browserImageMutex = new LocalMutex();
+    }
+
+    /**
+     * @param array<string, string> $parameters
+     * @param array<string, mixed> $input
+     */
+    public function runBrowser(
+        RunningStack $stack,
+        string $method,
+        string $path,
+        array $parameters,
+        array $input,
+        string $buildDirectory,
+        string $root,
+    ): void {
+        $network = $stack->metadata['network'] ?? null;
+        if (!is_string($network) || $network === '') {
+            throw new RuntimeException('operational-failure: verification stack has no browser network');
+        }
+        $browserHost = $stack->metadata['browser_host'] ?? null;
+        $containerPort = $stack->metadata['container_port'] ?? null;
+        if (!is_string($browserHost) || $browserHost === '' || !is_int($containerPort)) {
+            throw new RuntimeException('operational-failure: verification stack has no browser endpoint');
+        }
+        $cookies = is_array($input['required_cookies'] ?? null)
+            ? array_values(array_filter($input['required_cookies'], is_string(...)))
+            : [];
+        $plan = base64_encode(json_encode([
+            'url' => 'http://' . $browserHost . ':' . $containerPort . $path,
+            'method' => $method,
+            'parameters' => $parameters,
+            'cookies' => $cookies,
+        ], JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
+        $image = $this->browserImage($buildDirectory, $root);
+        $result = $this->processRunner->run(
+            [
+                'docker', 'run', '--rm', '--network', $network,
+                '--read-only', '--tmpfs', '/tmp:rw,noexec,nosuid,size=128m',
+                '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+                '--pids-limit', '512', '--memory', '1g', '--cpus', '1',
+                '--env', 'PSALM_BROWSER_PLAN',
+                $image,
+                'node', '/psalm-online-browser.js',
+            ],
+            $root,
+            $this->launchTimeout,
+            ['PSALM_BROWSER_PLAN' => $plan],
+        );
+        if ($result->exitCode !== 0) {
+            throw new RuntimeException(
+                'operational-failure: XSS browser failed: ' . trim($result->stderr . "\n" . $result->stdout),
+            );
+        }
     }
 
     /** @param array<string, mixed> $finding */
@@ -229,6 +285,91 @@ final class StackLauncher
         }
     }
 
+    private function browserImage(string $buildDirectory, string $root): string
+    {
+        $script = <<<'JS'
+const { chromium } = require('playwright');
+(async () => {
+  const plan = JSON.parse(Buffer.from(process.env.PSALM_BROWSER_PLAN, 'base64').toString('utf8'));
+  const browser = await chromium.launch({ args: ['--no-sandbox', '--disable-dev-shm-usage'] });
+  const context = await browser.newContext({ ignoreHTTPSErrors: true });
+  const origin = new URL(plan.url).origin;
+  if (Array.isArray(plan.cookies) && plan.cookies.length > 0) {
+    await context.addCookies(plan.cookies.map(name => ({ name, value: 'psalm-online', url: origin })));
+  }
+  const page = await context.newPage();
+  page.on('dialog', dialog => dialog.dismiss().catch(() => {}));
+  page.on('pageerror', () => {});
+  if (plan.method === 'POST') {
+    await page.goto('about:blank');
+    await page.evaluate(({ url, parameters }) => {
+      const form = document.createElement('form');
+      form.method = 'POST';
+      form.action = url;
+      for (const [name, value] of Object.entries(parameters)) {
+        const input = document.createElement('input');
+        input.name = name;
+        input.value = value;
+        form.appendChild(input);
+      }
+      document.body.appendChild(form);
+      form.submit();
+    }, plan);
+    await page.waitForLoadState('load', { timeout: 8000 }).catch(() => {});
+  } else {
+    const url = new URL(plan.url);
+    for (const [name, value] of Object.entries(plan.parameters)) url.searchParams.append(name, value);
+    await page.goto(url.href, { waitUntil: 'load', timeout: 8000 }).catch(() => {});
+  }
+  await page.waitForTimeout(250);
+  await page.locator('a[href]').evaluateAll(links => links.forEach(link => link.click())).catch(() => {});
+  await page.waitForTimeout(1250);
+  await browser.close();
+})().then(() => process.exit(0), error => { console.error(error); process.exit(2); });
+JS;
+        $definition = "FROM mcr.microsoft.com/playwright:v1.49.1-jammy\n"
+            . "RUN mkdir -p /opt/psalm-browser && cd /opt/psalm-browser && npm init -y >/dev/null 2>&1 "
+            . "&& PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install playwright@1.49.1 --no-audit --no-fund\n"
+            . 'RUN echo ' . base64_encode($script) . " | base64 -d > /psalm-online-browser.js\n"
+            . "ENV NODE_PATH=/opt/psalm-browser/node_modules\n";
+        $image = 'psalm-online-browser:' . substr(hash('sha256', $definition), 0, 16);
+        $existing = $this->processRunner->run(
+            ['docker', 'image', 'inspect', $image],
+            $root,
+            $this->launchTimeout,
+        );
+        if ($existing->exitCode === 0) {
+            return $image;
+        }
+
+        $lock = $this->browserImageMutex->acquire();
+        try {
+            $existing = $this->processRunner->run(
+                ['docker', 'image', 'inspect', $image],
+                $root,
+                $this->launchTimeout,
+            );
+            if ($existing->exitCode === 0) {
+                return $image;
+            }
+            $context = $buildDirectory . DIRECTORY_SEPARATOR . 'browser-image';
+            RepositoryManager::makeDirectory($context);
+            $dockerfile = $context . DIRECTORY_SEPARATOR . 'Dockerfile';
+            if (file_put_contents($dockerfile, $definition) === false) {
+                throw new RuntimeException('Could not create the XSS browser Dockerfile');
+            }
+            $this->checked(
+                ['docker', 'build', '--tag', $image, '--file', $dockerfile, $context],
+                $root,
+                $this->buildTimeout,
+            );
+        } finally {
+            $lock->release();
+        }
+
+        return $image;
+    }
+
     private function startCallback(
         string $network,
         string $name,
@@ -345,7 +486,13 @@ final class StackLauncher
             $this->processRunner,
             $published,
             '',
-            ['strategy' => 'compose', 'service' => $service, 'container_port' => $port],
+            [
+                'strategy' => 'compose',
+                'service' => $service,
+                'container_port' => $port,
+                'network' => $network,
+                'browser_host' => $service,
+            ],
             $cleanup,
             $this->launchTimeout,
         );
@@ -386,7 +533,13 @@ final class StackLauncher
             $this->processRunner,
             $published,
             '',
-            ['strategy' => 'dockerfile', 'container_port' => $port, ...$fallback],
+            [
+                'strategy' => 'dockerfile',
+                'container_port' => $port,
+                'network' => $network,
+                'browser_host' => $name,
+                ...$fallback,
+            ],
             $cleanup,
             $this->launchTimeout,
         );
@@ -449,6 +602,8 @@ final class StackLauncher
             [
                 'strategy' => 'php-project-adapter',
                 'container_port' => 8080,
+                'network' => $network,
+                'browser_host' => $name,
                 'php_version' => $phpVersion,
                 'runtime_image' => $runtimeImage,
                 ...$fallback,

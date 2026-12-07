@@ -85,11 +85,15 @@ usable declared image, Psalm generates an Apache container on the newest PHP ver
 function the code calls (5.6 for `mysql_*()`, 7.4 for `each()`). The stack's `strategy` says which one ran.
 When `composer.json` requires PHP, the generated runtime uses the newest supported release that satisfies it.
 
-The first deterministic operators cover OS command execution (`TaintedShell`), attacker-controlled callable
-execution (`TaintedCallable`), local file inclusion (`TaintedInclude`), and SSRF (`TaintedSSRF`). A fix is marked
-`proven` only after the exploit/fix/restore proof sandwich passes. `--satori-sync` creates private Satori issues
-only for findings that have both a reproduced exploit and a proven fix; synchronization is idempotent for a
-repository, revision, evidence fingerprint, and patch. Use `psalm online --help` for all options.
+Runtime verification covers OS command execution (`TaintedShell`), attacker-controlled callables
+(`TaintedCallable`), PHP code injection (`TaintedEval`), local file inclusion (`TaintedInclude`), SSRF
+(`TaintedSSRF`), filesystem access (`TaintedFile`), SQL and NoSQL injection (`TaintedSql`, `TaintedNosql`), three
+XSS contexts (`TaintedHtml`, `TaintedHtmlAttribute`, `TaintedUrlScheme`), and PHP object injection
+(`TaintedUnserialize`). SQL and NoSQL verdicts require a stable attack/control differential; XSS verdicts require a
+nonce-bound callback from an isolated browser. The first deterministic fix operators cover the original four
+families. A fix is marked `proven` only after the exploit/fix/restore proof sandwich passes. `--satori-sync` creates
+private Satori issues only for findings that have both a reproduced exploit and a proven fix. Synchronization is
+idempotent for a repository, revision, evidence fingerprint, and patch. Use `psalm online --help` for all options.
 
 Online runs up to two one-thread static scans concurrently by default, then assigns repositories stably to ten
 deterministic verification lanes and two Sonnet-assisted lanes under a shared twelve-session Docker ceiling. Sonnet
