@@ -5,7 +5,7 @@ declare(strict_types=1);
 
 final class PsalmOnlineDashboard
 {
-    /** @var array<string, array{lane: string, phase: string}> */
+    /** @var array<string, array{lane: string, phase: string, findings: int}> */
     private array $active = [];
 
     /** @var list<string> */
@@ -82,7 +82,7 @@ final class PsalmOnlineDashboard
         }
         if ($name === 'repository.admitted' && $repository !== null) {
             $lane = is_string($event['lane'] ?? null) ? $event['lane'] : 'deterministic';
-            $this->active[$repository] = ['lane' => $lane, 'phase' => 'static-waiting'];
+            $this->active[$repository] = ['lane' => $lane, 'phase' => 'static-waiting', 'findings' => 0];
             return;
         }
         if ($name === 'repository.materialize.started' && $repository !== null) {
@@ -95,9 +95,12 @@ final class PsalmOnlineDashboard
         }
         if ($name === 'repository.scan.finished') {
             $this->scanned++;
-            $this->staticFindings += self::integer($event, 'finding_count', 0);
+            $findingCount = self::integer($event, 'finding_count', 0);
+            $this->staticFindings += $findingCount;
             if ($repository !== null) {
-                $this->setPhase($repository, 'verify-waiting');
+                $this->setFindings($repository, $findingCount);
+                $lane = $this->active[$repository]['lane'] ?? 'deterministic';
+                $this->setPhase($repository, $findingCount > 0 ? $lane . '-queued' : 'finishing');
             }
             return;
         }
@@ -105,7 +108,8 @@ final class PsalmOnlineDashboard
             && $repository !== null
         ) {
             $this->phase = 'Dynamic verification';
-            $this->setPhase($repository, 'verify-running');
+            $lane = $this->active[$repository]['lane'] ?? 'deterministic';
+            $this->setPhase($repository, $lane . '-active');
             if ($name === 'finding.started') {
                 $family = is_string($event['family'] ?? null) ? $event['family'] : 'finding';
                 $this->activity('verifying ' . $repository . ' · ' . $family);
@@ -138,10 +142,12 @@ final class PsalmOnlineDashboard
         if ($name === 'repository.completed' || $name === 'repository.failed') {
             if ($repository !== null) {
                 $lane = $this->active[$repository]['lane'] ?? 'deterministic';
-                if ($lane === 'sonnet') {
-                    $this->sonnetDone++;
-                } else {
-                    $this->deterministicDone++;
+                if (($this->active[$repository]['findings'] ?? 0) > 0) {
+                    if ($lane === 'sonnet') {
+                        $this->sonnetDone++;
+                    } else {
+                        $this->deterministicDone++;
+                    }
                 }
                 unset($this->active[$repository]);
             }
@@ -192,128 +198,193 @@ final class PsalmOnlineDashboard
         }
     }
 
-    public function render(int $width = 120): string
+    public function render(
+        int $width = 120,
+        int $height = 34,
+        bool $showHelp = false,
+        bool $color = false,
+    ): string
     {
-        $width = max(80, $width);
-        $inside = $width - 2;
+        $width = max(100, $width);
+        $height = max(28, $height);
+        if ($showHelp) {
+            return self::help($width, $height, $color);
+        }
+        $stats = $this->pipelineStats();
         $elapsed = (float) max(
             $this->lastElapsedMs / 1_000,
             $this->started > 0 ? time() - $this->started : 0,
         );
-        $staticActive = $this->countPhases(['materialize', 'scan']);
-        $staticWaiting = $this->countPhases(['static-waiting']);
-        $verifyWaiting = $this->countPhases(['verify-waiting']);
-        $verifyRunning = $this->countPhases(['verify-running']);
-        $deterministicActive = $this->countLane('deterministic');
-        $sonnetActive = $this->countLane('sonnet');
         $rate = $elapsed > 0.0 ? (float) $this->completed * 3_600.0 / $elapsed : 0.0;
         $issueRate = $elapsed >= 300.0 ? (float) $this->exploits * 3_600.0 / $elapsed : null;
-        $progress = $this->total > 0 ? min(1.0, (float) $this->completed / (float) $this->total) : 0.0;
-        $discovery = $this->discoverySlices > 0
-            ? (float) $this->discoverySlice / (float) $this->discoverySlices
-            : 0.0;
-        $lines = [];
-        $lines[] = self::border($width, ' PSALM ONLINE · AUTONOMOUS SECURITY RESEARCH ', '┌', '┐');
-        $lines[] = self::row(
-            ' ' . strtoupper($this->phase) . '  ·  run ' . ($this->runId !== '' ? $this->runId : 'initializing')
-                . '  ·  elapsed ' . self::duration((int) $elapsed),
-            $inside,
-        );
-        $lines[] = self::border($width, ' Pipeline ');
-        if ($this->phase === 'Discovery') {
-            $lines[] = self::row(
-                'Discovery  ' . self::gauge($discovery, 34) . sprintf(
-                    ' %3d/%-3d  %s repositories',
-                    $this->discoverySlice,
-                    $this->discoverySlices,
-                    number_format($this->discovered),
-                ),
-                $inside,
-            );
-        } else {
-            $lines[] = self::row(
-                'Research   ' . self::gauge($progress, 34) . sprintf(
-                    ' %s/%s  %.1f repos/h',
-                    number_format($this->completed),
-                    number_format($this->total),
-                    $rate,
-                ),
-                $inside,
-            );
-        }
-        $lines[] = self::row(
+        $visiblePhase = $stats['verify_running'] > 0
+            ? 'Dynamic verification'
+            : ($stats['static_active'] > 0 ? 'Static analysis' : $this->phase);
+        $issueRateLabel = $issueRate === null ? '–' : number_format($issueRate, 1);
+        $header = self::panel('', [
+            ' PSALM ONLINE   ' . $visiblePhase
+                . '  ·  discovered ' . number_format($this->discovered)
+                . '  ·  exploits ' . $issueRateLabel . '/h'
+                . '  ·  elapsed ' . self::duration((int) $elapsed)
+                . '  ·  run ' . ($this->runId !== '' ? $this->runId : 'initializing'),
+        ], $width, 3);
+
+        $progressPanel = $this->progressPanel($width, $rate);
+        $pipeline = $this->pipelinePanel($width, $stats, $issueRateLabel);
+
+        $improvement = self::panel(' Where to improve ', [
+            $this->bottleneck($stats['static_active'], $stats['verify_waiting'], $stats['verify_running']),
             sprintf(
-                'Static     active %2d/%-2d (+%-2d queued)   scanned %-6s candidates %-6s   checkouts in flight %-3d',
-                $staticActive,
-                $this->staticLimit,
-                $staticWaiting,
+                'Static: %s scanned · %s candidates · %.1f repositories/hour.',
                 number_format($this->scanned),
                 number_format($this->staticFindings),
-                count($this->active),
+                $rate,
             ),
-            $inside,
-        );
-        $lines[] = self::border($width, ' Verification ');
-        $lines[] = self::row('Lane                 In flight    Waiting    Done       Capacity', $inside);
-        $lines[] = self::row(sprintf(
-            'Deterministic        %6d      %6d    %6d       %2d workers',
-            $deterministicActive,
-            $verifyWaiting,
-            $this->deterministicDone,
-            $this->deterministicLimit,
-        ), $inside);
-        $lines[] = self::row(sprintf(
-            'Sonnet               %6d      %6s    %6d       %2d workers',
-            $sonnetActive,
-            '—',
-            $this->sonnetDone,
-            $this->sonnetLimit,
-        ), $inside);
-        $lines[] = self::row(sprintf(
-            'Docker verification  %6d      %6d                   %2d slots',
-            $verifyRunning,
-            $verifyWaiting,
-            $this->dockerLimit,
-        ), $inside);
-        $lines[] = self::border($width, ' Outcomes ');
-        $lines[] = self::row(sprintf(
-            'Static findings %-7s  Exploits %-6s  Proven fixes %-6s  Failures %-6s (%d timeouts)',
-            number_format($this->findings),
-            number_format($this->exploits),
-            number_format($this->fixes),
-            number_format($this->failures),
-            $this->timeouts,
-        ), $inside);
-        $lines[] = self::row(
-            'Exploit rate ' . ($issueRate === null ? 'warming up' : number_format($issueRate, 2) . '/h')
-                . '  ·  exploit yield ' . ($this->findings > 0
-                    ? number_format(100 * $this->exploits / $this->findings, 2) . '%'
-                    : '—')
-                . '  ·  fix yield ' . ($this->exploits > 0
-                    ? number_format(100 * $this->fixes / $this->exploits, 1) . '%'
-                    : '—'),
-            $inside,
-        );
-        $lines[] = self::border($width, ' Where to improve ');
-        $lines[] = self::row($this->bottleneck($staticActive, $verifyWaiting, $verifyRunning), $inside);
-        $lines[] = self::row(
-            'Debug: events.ndjson + run.partial.json + process logs + diagnostics contain timings, reasons and stacks.',
-            $inside,
-        );
-        $lines[] = self::border($width, ' Activity ');
-        foreach (array_slice($this->activity, -7) as $activity) {
-            $lines[] = self::row('• ' . $activity, $inside);
+            'Dynamic: ' . number_format($this->exploits) . ' exploits from '
+                . number_format($this->findings) . ' findings · deterministic '
+                . $stats['deterministic_active'] . ' active · AI ' . $stats['sonnet_active'] . ' active.',
+            'Debug: timings, reason codes, process logs and stacktraces are durable in the run directory.',
+        ], $width, 6);
+
+        $activityHeight = max(6, $height - 21);
+        $activityRows = [];
+        foreach (array_slice($this->activity, -($activityHeight - 2)) as $activity) {
+            $activityRows[] = $activity;
         }
-        while (count($lines) < 22) {
-            $lines[] = self::row('', $inside);
-        }
-        $lines[] = self::border(
+        $activityPanel = self::panel(' Activity ', $activityRows, $width, $activityHeight);
+        $footer = self::fit(
+            'q close dashboard · h/? help · Ctrl-C in the Engine window stops safely · static findings never count as exploits',
             $width,
-            ' Ctrl-C closes this view; the research run continues ',
-            '└',
-            '┘',
         );
-        return implode("\n", $lines) . "\n";
+
+        $screen = implode("\n", [
+            ...$header,
+            ...$progressPanel,
+            ...$pipeline,
+            ...$improvement,
+            ...$activityPanel,
+            $footer,
+        ]) . "\n";
+        return $color ? self::colorize($screen, $visiblePhase) : $screen;
+    }
+
+    /**
+     * @return array{
+     *     static_waiting: int,
+     *     static_active: int,
+     *     deterministic_queued: int,
+     *     deterministic_active: int,
+     *     sonnet_queued: int,
+     *     sonnet_active: int,
+     *     verify_waiting: int,
+     *     verify_running: int
+     * }
+     * @psalm-capabilities read-props
+     */
+    private function pipelineStats(): array
+    {
+        $deterministicQueued = $this->countPhases(['deterministic-queued']);
+        $deterministicActive = $this->countPhases(['deterministic-active']);
+        $sonnetQueued = $this->countPhases(['sonnet-queued']);
+        $sonnetActive = $this->countPhases(['sonnet-active']);
+        return [
+            'static_waiting' => $this->countPhases(['static-waiting']),
+            'static_active' => $this->countPhases(['materialize', 'scan']),
+            'deterministic_queued' => $deterministicQueued,
+            'deterministic_active' => $deterministicActive,
+            'sonnet_queued' => $sonnetQueued,
+            'sonnet_active' => $sonnetActive,
+            'verify_waiting' => $deterministicQueued + $sonnetQueued,
+            'verify_running' => $deterministicActive + $sonnetActive,
+        ];
+    }
+
+    /**
+     * @return list<string>
+     * @psalm-capabilities read-props
+     */
+    private function progressPanel(int $width, float $rate): array
+    {
+        if ($this->phase === 'Discovery') {
+            $label = sprintf(
+                '%3d/%-3d · %s repositories',
+                $this->discoverySlice,
+                $this->discoverySlices,
+                number_format($this->discovered),
+            );
+            $ratio = $this->discoverySlices > 0
+                ? (float) $this->discoverySlice / (float) $this->discoverySlices
+                : 0.0;
+            $title = ' Discovery ';
+        } else {
+            $label = sprintf(
+                '%s / %s · %.1f repos/h',
+                number_format($this->completed),
+                number_format($this->total),
+                $rate,
+            );
+            $ratio = $this->total > 0 ? min(1.0, (float) $this->completed / (float) $this->total) : 0.0;
+            $title = ' Static pass ';
+        }
+        $gaugeWidth = max(20, $width - mb_strwidth($label) - 8);
+        return self::panel($title, [self::gauge($ratio, $gaugeWidth) . ' ' . $label], $width, 3);
+    }
+
+    /**
+     * @param array{
+     *     static_waiting: int,
+     *     static_active: int,
+     *     deterministic_queued: int,
+     *     deterministic_active: int,
+     *     sonnet_queued: int,
+     *     sonnet_active: int,
+     *     verify_waiting: int,
+     *     verify_running: int
+     * } $stats
+     * @return list<string>
+     * @psalm-capabilities read-props
+     */
+    private function pipelinePanel(int $width, array $stats, string $issueRateLabel): array
+    {
+        $leftWidth = (int) floor((float) $width * 0.55);
+        $rightWidth = $width - $leftWidth;
+        $columnWeights = [34, 14, 14, 14, 18];
+        $laneLines = [
+            self::columns(['Stage / lane', 'Queued', 'Active', 'Done', 'Capacity'], $columnWeights, $leftWidth - 2),
+            self::columns(['Static analysis', (string) $stats['static_waiting'],
+                (string) $stats['static_active'], (string) $this->scanned,
+                $this->staticLimit . ' workers'], $columnWeights, $leftWidth - 2),
+            self::columns(['Deterministic dynamic', (string) $stats['deterministic_queued'],
+                (string) $stats['deterministic_active'], (string) $this->deterministicDone,
+                $this->deterministicLimit . ' workers'], $columnWeights, $leftWidth - 2),
+            self::columns(['Sonnet 5.5 dynamic', (string) $stats['sonnet_queued'],
+                (string) $stats['sonnet_active'], (string) $this->sonnetDone,
+                $this->sonnetLimit . ' workers'], $columnWeights, $leftWidth - 2),
+            self::columns(['Docker verification', (string) $stats['verify_waiting'],
+                (string) $stats['verify_running'], (string) ($this->deterministicDone + $this->sonnetDone),
+                $this->dockerLimit . ' slots'], $columnWeights, $leftWidth - 2),
+        ];
+        $laneTitle = sprintf(
+            ' Verification · docker %d/%d (+%d queued) ',
+            $stats['verify_running'],
+            $this->dockerLimit,
+            $stats['verify_waiting'],
+        );
+        $lanePanel = self::panel($laneTitle, $laneLines, $leftWidth, 8);
+        $outcomePanel = self::panel(' Outcomes ', [
+            self::columns(['Result', 'Count', 'Detail'], [52, 20, 28], $rightWidth - 2),
+            self::columns(['Static findings', number_format($this->findings),
+                number_format($this->staticFindings) . ' candidates'], [52, 20, 28], $rightWidth - 2),
+            self::columns(['Runtime exploits', number_format($this->exploits),
+                $issueRateLabel . '/h'], [52, 20, 28], $rightWidth - 2),
+            self::columns(['Proven fixes', number_format($this->fixes),
+                $this->exploits > 0
+                    ? number_format(100 * $this->fixes / $this->exploits, 1) . '% yield'
+                    : '—'], [52, 20, 28], $rightWidth - 2),
+            self::columns(['Operational failures', number_format($this->failures),
+                $this->timeouts . ' timeouts'], [52, 20, 28], $rightWidth - 2),
+        ], $rightWidth, 8);
+        return self::sideBySide($lanePanel, $outcomePanel);
     }
 
     /** @psalm-capabilities read-props */
@@ -343,23 +414,28 @@ final class PsalmOnlineDashboard
         ));
     }
 
-    /** @psalm-capabilities read-props */
-    private function countLane(string $lane): int
-    {
-        return count(array_filter(
-            $this->active,
-            static fn(array $state): bool => $state['lane'] === $lane,
-        ));
-    }
-
     /** @psalm-capabilities read-props|write-this-props|write-refs */
     private function setPhase(string $repository, string $phase): void
     {
         if (!isset($this->active[$repository])) {
-            $this->active[$repository] = ['lane' => 'deterministic', 'phase' => $phase];
+            $this->active[$repository] = ['lane' => 'deterministic', 'phase' => $phase, 'findings' => 0];
             return;
         }
         $this->active[$repository]['phase'] = $phase;
+    }
+
+    /** @psalm-capabilities read-props|write-this-props|write-refs */
+    private function setFindings(string $repository, int $findings): void
+    {
+        if (!isset($this->active[$repository])) {
+            $this->active[$repository] = [
+                'lane' => 'deterministic',
+                'phase' => 'static-waiting',
+                'findings' => $findings,
+            ];
+            return;
+        }
+        $this->active[$repository]['findings'] = $findings;
     }
 
     private function activity(string $message): void
@@ -393,7 +469,121 @@ final class PsalmOnlineDashboard
     private static function gauge(float $ratio, int $width): string
     {
         $filled = (int) ((float) $width * min(1.0, max(0.0, $ratio)));
-        return '[' . str_repeat('█', $filled) . str_repeat('░', $width - $filled) . ']';
+        return str_repeat('█', $filled) . str_repeat('░', $width - $filled);
+    }
+
+    /**
+     * @param list<string> $content
+     * @return list<string>
+     * @psalm-pure
+     */
+    private static function panel(string $title, array $content, int $width, int $height): array
+    {
+        $lines = [self::border($width, $title, '┌', '┐')];
+        $rows = max(0, $height - 2);
+        for ($index = 0; $index < $rows; $index++) {
+            $lines[] = self::row($content[$index] ?? '', $width - 2);
+        }
+        $lines[] = self::border($width, '', '└', '┘');
+        return $lines;
+    }
+
+    /**
+     * @param list<string> $left
+     * @param list<string> $right
+     * @return list<string>
+     * @psalm-pure
+     */
+    private static function sideBySide(array $left, array $right): array
+    {
+        $lines = [];
+        $height = max(count($left), count($right));
+        for ($index = 0; $index < $height; $index++) {
+            $lines[] = ($left[$index] ?? '') . ($right[$index] ?? '');
+        }
+        return $lines;
+    }
+
+    /**
+     * @param list<string> $values
+     * @param list<int> $weights
+     * @psalm-pure
+     */
+    private static function columns(array $values, array $weights, int $width): string
+    {
+        $line = '';
+        $remaining = $width;
+        $totalWeight = max(1, array_sum($weights));
+        $last = count($values) - 1;
+        foreach ($values as $index => $value) {
+            $columnWidth = $index === $last
+                ? $remaining
+                : min(
+                    $remaining,
+                    (int) floor((float) $width * (float) ($weights[$index] ?? 0) / (float) $totalWeight),
+                );
+            $line .= self::fit($value, $columnWidth);
+            $remaining -= $columnWidth;
+        }
+        return self::fit($line, $width);
+    }
+
+    /** @psalm-pure */
+    private static function fit(string $value, int $width): string
+    {
+        $value = mb_strimwidth($value, 0, max(0, $width));
+        return $value . str_repeat(' ', max(0, $width - mb_strwidth($value)));
+    }
+
+    /** @psalm-pure */
+    private static function colorize(string $screen, string $phase): string
+    {
+        $reset = "\033[0m";
+        $screen = str_replace(' PSALM ONLINE ', "\033[1;30;46m PSALM ONLINE $reset", $screen);
+        $screen = str_replace($phase, "\033[1m$phase$reset", $screen);
+        $screen = preg_replace_callback(
+            '/█+/',
+            /** @param array<array-key, string> $match */
+            static fn(array $match): string => "\033[36m" . ($match[0] ?? '') . $reset,
+            $screen,
+        ) ?? $screen;
+        $screen = preg_replace_callback(
+            '/(Runtime exploits\s+)([0-9,]+)/',
+            /** @param array<array-key, string> $match */
+            static fn(array $match): string => ($match[1] ?? '') . "\033[1;32m" . ($match[2] ?? '') . $reset,
+            $screen,
+        ) ?? $screen;
+        $screen = preg_replace_callback(
+            '/(Operational failures\s+)([1-9][0-9,]*)/',
+            /** @param array<array-key, string> $match */
+            static fn(array $match): string => ($match[1] ?? '') . "\033[1;31m" . ($match[2] ?? '') . $reset,
+            $screen,
+        ) ?? $screen;
+        return $screen;
+    }
+
+    /** @psalm-pure */
+    private static function help(int $width, int $height, bool $color): string
+    {
+        $helpWidth = min(94, $width);
+        $help = self::panel(' Help · h, ? or Esc to close ', [
+            'Keys',
+            '  q         close this dashboard; the foreground engine keeps running',
+            '  h / ?     show or hide this help',
+            '  Ctrl-C    close this dashboard; use Ctrl-C in the Engine window to stop the run',
+            '',
+            'Pipeline',
+            '  Static analysis, deterministic dynamic verification and Sonnet are counted separately.',
+            '  Queued / Active / Done are driven by durable Psalm Online events, not process guesses.',
+            '',
+            'Where to improve identifies whether static scans, Docker verification or failures limit yield.',
+        ], $helpWidth, 14);
+        $left = str_repeat(' ', intdiv($width - $helpWidth, 2));
+        $top = max(0, intdiv($height - count($help), 2));
+        $screen = str_repeat("\n", $top)
+            . implode("\n", array_map(static fn(string $line): string => $left . $line, $help))
+            . "\n";
+        return $color ? "\033[1m" . $screen . "\033[0m" : $screen;
     }
 
     /** @psalm-pure */
@@ -411,7 +601,6 @@ final class PsalmOnlineDashboard
     /** @psalm-pure */
     private static function row(string $value, int $inside): string
     {
-        $value = preg_replace('/\s+/', ' ', $value) ?? $value;
         $value = mb_strimwidth($value, 0, $inside);
         return '│' . $value . str_repeat(' ', max(0, $inside - mb_strwidth($value))) . '│';
     }
@@ -467,19 +656,55 @@ if (!is_resource($events)) {
     exit(1);
 }
 $dashboard = new PsalmOnlineDashboard();
+$interactive = $watch && function_exists('posix_isatty') && posix_isatty(STDIN);
+$showHelp = false;
+if ($interactive) {
+    stream_set_blocking(STDIN, false);
+}
+$columns = getenv('COLUMNS');
+$width = is_string($columns) && ctype_digit($columns) ? max(100, (int) $columns) : 120;
+$rows = getenv('LINES');
+$height = is_string($rows) && ctype_digit($rows) ? max(28, (int) $rows) : 34;
 
 while (true) {
     clearstatcache(true, $eventsPath);
     while (($line = fgets($events)) !== false) {
         $dashboard->applyJson($line);
     }
-    $columns = getenv('COLUMNS');
-    $width = is_string($columns) && ctype_digit($columns) ? max(80, (int) $columns) : 120;
-    fwrite(STDOUT, ($watch ? "\033[H\033[2J" : '') . $dashboard->render($width));
+    $input = '';
+    if ($interactive) {
+        fwrite(STDOUT, "\033[18t");
+        $read = [STDIN];
+        $write = null;
+        $except = null;
+        if (stream_select($read, $write, $except, 0, 50_000) > 0) {
+            $readInput = fread(STDIN, 64);
+            $input = is_string($readInput) ? $readInput : '';
+            if (preg_match('/\033\[8;(\d+);(\d+)t/', $input, $matches) === 1
+                && isset($matches[0], $matches[1], $matches[2])
+            ) {
+                $height = max(28, (int) $matches[1]);
+                $width = max(100, (int) $matches[2]);
+                $input = str_replace($matches[0], '', $input);
+            }
+        }
+    }
+    if (str_contains($input, 'q') || str_contains($input, 'Q')) {
+        break;
+    }
+    if (str_contains($input, 'h') || str_contains($input, 'H') || str_contains($input, '?')) {
+        $showHelp = !$showHelp;
+    } elseif (str_contains($input, "\033") && $showHelp) {
+        $showHelp = false;
+    }
+    fwrite(
+        STDOUT,
+        ($watch ? "\033[H\033[2J" : '') . $dashboard->render($width, $height, $showHelp, $interactive),
+    );
     if (!$watch) {
         break;
     }
-    usleep(500_000);
+    usleep(450_000);
     fseek($events, 0, SEEK_CUR);
 }
 fclose($events);

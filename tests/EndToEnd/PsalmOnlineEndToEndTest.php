@@ -234,9 +234,12 @@ SH;
             );
             self::assertSame(0, $result->exitCode, $result->stderr);
             self::assertStringContainsString('PSALM ONLINE', $result->stdout);
-            self::assertStringContainsString('Static findings 2', $result->stdout);
-            self::assertStringContainsString('Exploits 1', $result->stdout);
-            self::assertStringContainsString('Proven fixes 1', $result->stdout);
+            self::assertStringContainsString('Static analysis', $result->stdout);
+            self::assertStringContainsString('Deterministic dynamic', $result->stdout);
+            self::assertStringContainsString('Sonnet 5.5 dynamic', $result->stdout);
+            self::assertMatchesRegularExpression('/Static findings\s+2/', $result->stdout);
+            self::assertMatchesRegularExpression('/Runtime exploits\s+1/', $result->stdout);
+            self::assertMatchesRegularExpression('/Proven fixes\s+1/', $result->stdout);
             self::assertStringContainsString('Where to improve', $result->stdout);
         } finally {
             $filesystem->remove($workspace);
