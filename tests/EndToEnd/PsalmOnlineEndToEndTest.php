@@ -4,13 +4,18 @@ declare(strict_types=1);
 
 namespace Psalm\Tests\EndToEnd;
 
+use Amp\Serialization\PassthroughSerializer;
+use Amp\TimeoutCancellation;
 use InvalidArgumentException;
 use PHPUnit\Framework\TestCase;
+use Psalm\Internal\Online\AdjustableSemaphore;
 use Psalm\Internal\Online\EvolutionStore;
+use Psalm\Internal\Online\OnlineControl;
 use Psalm\Internal\Online\Options;
 use Psalm\Internal\Online\ProcessRunner;
 use Psalm\Internal\Online\PublicReport;
 use Psalm\Internal\Online\RepositoryManager;
+use Psalm\Internal\Online\ResourceMonitor;
 use Psalm\Internal\Online\RunDeadlineReached;
 use Psalm\Internal\Online\RunInterrupted;
 use Psalm\Internal\Online\RunRecorder;
@@ -22,15 +27,22 @@ use Psalm\Internal\Online\StackLauncher;
 use RuntimeException;
 use Symfony\Component\Filesystem\Filesystem;
 
+use function Amp\Ipc\connect;
+use function Amp\async;
+use function Amp\delay;
 use function array_column;
+use function array_fill;
 use function array_filter;
 use function array_keys;
+use function array_map;
 use function array_unique;
+use function array_values;
 use function bin2hex;
 use function chmod;
 use function count;
 use function dirname;
 use function explode;
+use function file;
 use function file_get_contents;
 use function file_put_contents;
 use function filesize;
@@ -38,6 +50,7 @@ use function function_exists;
 use function glob;
 use function hash;
 use function hash_file;
+use function implode;
 use function is_array;
 use function is_file;
 use function is_string;
@@ -48,6 +61,7 @@ use function microtime;
 use function posix_kill;
 use function random_bytes;
 use function sort;
+use function str_contains;
 use function str_repeat;
 use function str_replace;
 use function str_starts_with;
@@ -58,6 +72,8 @@ use function trim;
 use function usleep;
 
 use const DIRECTORY_SEPARATOR;
+use const FILE_IGNORE_NEW_LINES;
+use const FILE_SKIP_EMPTY_LINES;
 use const JSON_THROW_ON_ERROR;
 use const PHP_BINARY;
 use const SIGKILL;
@@ -206,6 +222,16 @@ SH;
         $filesystem->mkdir($workspace);
         $events = [
             ['event' => 'run.started', 'run_id' => 'online-test', 'recorded_at' => '2026-12-07T18:00:00Z'],
+            [
+                'event' => 'control.ready',
+                'limits' => ['static' => 6, 'deterministic' => 10, 'sonnet' => 2, 'docker' => 12],
+            ],
+            [
+                'event' => 'resources',
+                'cpu' => 0.78,
+                'memory' => 0.23,
+                'limits' => ['static' => 6, 'deterministic' => 10, 'sonnet' => 2, 'docker' => 12],
+            ],
             ['event' => 'discovery.finished', 'target_count' => 100],
             ['event' => 'repository.admitted', 'repository' => 'acme/app', 'lane' => 'deterministic'],
             ['event' => 'repository.scan.finished', 'repository' => 'acme/app', 'finding_count' => 2],
@@ -237,6 +263,9 @@ SH;
             self::assertStringContainsString('Static analysis', $result->stdout);
             self::assertStringContainsString('Deterministic dynamic', $result->stdout);
             self::assertStringContainsString('Sonnet 5.5 dynamic', $result->stdout);
+            self::assertStringContainsString('CPU 78%', $result->stdout);
+            self::assertStringContainsString('RAM 23%', $result->stdout);
+            self::assertMatchesRegularExpression('/▶ Static analysis.*6 workers/', $result->stdout);
             self::assertMatchesRegularExpression('/Static findings\s+2/', $result->stdout);
             self::assertMatchesRegularExpression('/Runtime exploits\s+1/', $result->stdout);
             self::assertMatchesRegularExpression('/Proven fixes\s+1/', $result->stdout);
@@ -244,6 +273,83 @@ SH;
         } finally {
             $filesystem->remove($workspace);
         }
+    }
+
+    public function testOnlineConcurrencyCanIncreaseAndDecreaseWithoutRevokingActiveWork(): void
+    {
+        $semaphore = new AdjustableSemaphore(1);
+        $first = $semaphore->acquire();
+        $secondFuture = async(static fn() => $semaphore->acquire());
+        delay(0.01);
+        self::assertFalse($secondFuture->isComplete());
+
+        $semaphore->setLimit(2);
+        $second = $secondFuture->await(new TimeoutCancellation(1.0));
+        $semaphore->setLimit(1);
+        $thirdFuture = async(static fn() => $semaphore->acquire());
+        delay(0.01);
+        self::assertFalse($thirdFuture->isComplete());
+
+        $first->release();
+        delay(0.01);
+        self::assertFalse($thirdFuture->isComplete());
+        $second->release();
+        $third = $thirdFuture->await(new TimeoutCancellation(1.0));
+        $third->release();
+    }
+
+    public function testOnlineControlChangesCapacityAndClosesSilentClients(): void
+    {
+        $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnlineControl-' . bin2hex(random_bytes(8));
+        $filesystem = new Filesystem();
+        $filesystem->mkdir($workspace);
+        $control = null;
+        $client = null;
+        $silent = null;
+
+        try {
+            $recorder = new RunRecorder($workspace . '/run');
+            $semaphore = new AdjustableSemaphore(2);
+            $control = OnlineControl::listen($recorder->directory, ['static' => $semaphore], $recorder);
+            $socket = OnlineControl::socketPath($recorder->directory);
+            $serializer = new PassthroughSerializer();
+            $client = connect($socket, new TimeoutCancellation(1.0), $serializer, 4_096);
+            $client->send(json_encode(['lane' => 'static', 'limit' => 5], JSON_THROW_ON_ERROR));
+            $response = $client->receive(new TimeoutCancellation(1.0));
+            self::assertIsString($response);
+            self::assertSame(
+                ['ok' => true, 'limits' => ['static' => 5]],
+                json_decode($response, true, 8, JSON_THROW_ON_ERROR),
+            );
+            self::assertSame(5, $semaphore->limit());
+
+            $silent = connect($socket, new TimeoutCancellation(1.0), $serializer, 4_096);
+            delay(0.01);
+            $control->close();
+            self::assertNull($silent->receive(new TimeoutCancellation(1.0)));
+            $events = (string) file_get_contents($recorder->directory . '/events.ndjson');
+            self::assertStringContainsString('"event":"control.ready"', $events);
+            self::assertStringContainsString('"event":"concurrency.changed"', $events);
+        } finally {
+            $client?->disconnect();
+            $silent?->disconnect();
+            $control?->close();
+            $filesystem->remove($workspace);
+        }
+    }
+
+    public function testOnlineResourceSamplesParseLinuxHostMetrics(): void
+    {
+        self::assertSame(
+            ['idle' => 60, 'total' => 150],
+            ResourceMonitor::cpuTimes("cpu  10 20 30 40 20 10 10 10\ncpu0 1 2 3 4 5\n"),
+        );
+        self::assertSame(
+            0.75,
+            ResourceMonitor::memoryUsage("MemTotal:       1000 kB\nMemAvailable:    250 kB\n"),
+        );
+        self::assertNull(ResourceMonitor::cpuTimes('cpu incomplete'));
+        self::assertNull(ResourceMonitor::memoryUsage('MemTotal: 0 kB'));
     }
 
     public function testOnlineEvolutionPromotesOnlyRuntimeProvenRecipesAcrossRuns(): void

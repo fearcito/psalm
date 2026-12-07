@@ -5,17 +5,19 @@ declare(strict_types=1);
 namespace Psalm\Internal\Cli;
 
 use Amp\Future;
-use Amp\Sync\LocalSemaphore;
 use Closure;
 use InvalidArgumentException;
 use Psalm\Internal\CliUtils;
 use Psalm\Internal\Mcp\ProcessGroup;
+use Psalm\Internal\Online\AdjustableSemaphore;
 use Psalm\Internal\Online\EvolutionStore;
 use Psalm\Internal\Online\Fixer;
+use Psalm\Internal\Online\OnlineControl;
 use Psalm\Internal\Online\Options;
 use Psalm\Internal\Online\ProcessRunner;
 use Psalm\Internal\Online\PublicReport;
 use Psalm\Internal\Online\RepositoryManager;
+use Psalm\Internal\Online\ResourceMonitor;
 use Psalm\Internal\Online\RunDeadlineReached;
 use Psalm\Internal\Online\RunInterrupted;
 use Psalm\Internal\Online\RunRecorder;
@@ -30,13 +32,13 @@ use SebastianBergmann\Diff\Differ;
 use SebastianBergmann\Diff\Output\StrictUnifiedDiffOutputBuilder;
 use Throwable;
 
+use function Amp\Future\awaitAll;
+use function Amp\async;
 use function array_count_values;
 use function array_filter;
 use function array_map;
 use function array_slice;
 use function array_values;
-use function Amp\async;
-use function Amp\Future\awaitAll;
 use function basename;
 use function bin2hex;
 use function chmod;
@@ -54,11 +56,13 @@ use function is_file;
 use function is_string;
 use function json_encode;
 use function ksort;
+use function max;
 use function microtime;
 use function preg_match;
 use function random_bytes;
 use function realpath;
 use function str_starts_with;
+use function substr;
 use function trim;
 
 use const DIRECTORY_SEPARATOR;
@@ -334,10 +338,21 @@ final class Online
         $sonnetEnabled = $options->parallelSonnet > 0
             && ($options->sonnetExplicitTargets
                 || ($options->repositories === [] && $options->repositoriesFile === null));
-        $staticSlots = new LocalSemaphore(max(1, $options->staticParallel));
-        $deterministicSlots = new LocalSemaphore(max(1, $options->parallelDeterministic));
-        $sonnetSlots = $sonnetEnabled ? new LocalSemaphore(max(1, $options->parallelSonnet)) : null;
-        $dockerSlots = new LocalSemaphore(max(1, $options->parallelDocker));
+        $staticSlots = new AdjustableSemaphore(max(1, $options->staticParallel));
+        $deterministicSlots = new AdjustableSemaphore(max(1, $options->parallelDeterministic));
+        $sonnetSlots = $sonnetEnabled ? new AdjustableSemaphore(max(1, $options->parallelSonnet)) : null;
+        $dockerSlots = new AdjustableSemaphore(max(1, $options->parallelDocker));
+        $semaphores = [
+            'static' => $staticSlots,
+            'deterministic' => $deterministicSlots,
+            'docker' => $dockerSlots,
+        ];
+        if ($sonnetSlots !== null) {
+            $semaphores['sonnet'] = $sonnetSlots;
+        }
+        $control = OnlineControl::listen($runDirectory, $semaphores, $recorder);
+        $resources = new ResourceMonitor($recorder, $control->limits(...));
+        $resources->start();
         $sonnetPlanner = $sonnetEnabled
             ? new SonnetPlanner($processRunner, $options->sonnetModel, $options->sonnetTimeout, $recorder)
             : null;
@@ -409,11 +424,13 @@ final class Online
             $sonnetEnabled,
         ): void {
             $target = $targets[$index];
-            $workers = $options->parallelDeterministic + ($sonnetEnabled ? $options->parallelSonnet : 0);
-            $lane = $sonnetEnabled && $index % $workers >= $options->parallelDeterministic
+            $deterministicLimit = $deterministicSlots->limit();
+            $sonnetLimit = $sonnetSlots?->limit() ?? 0;
+            $workers = $deterministicLimit + $sonnetLimit;
+            $lane = $sonnetEnabled && $index % $workers >= $deterministicLimit
                 ? 'sonnet'
                 : 'deterministic';
-            if ($lane === 'sonnet' && $sonnetQueued >= 2 * $options->parallelSonnet) {
+            if ($lane === 'sonnet' && $sonnetQueued >= 2 * $sonnetLimit) {
                 $lane = 'deterministic';
                 $recorder->event('repository.lane_overflow', [
                     'repository' => $target,
@@ -457,7 +474,11 @@ final class Online
                     array $repositoryRun,
                     array $findings,
                     array $repositoryErrors,
-                ) use (&$activeStates, $index, $checkpoint): void {
+                ) use (
+                    &$activeStates,
+                    $index,
+                    $checkpoint,
+): void {
                     $activeStates[$index] = [
                         'repository_run' => $repositoryRun,
                         'findings' => $findings,
@@ -566,6 +587,9 @@ final class Online
             awaitAll($active);
             $processRunner->stopAll($e->signal);
             throw $e;
+        } finally {
+            $resources->stop();
+            $control->close();
         }
 
         ksort($completed);
@@ -614,10 +638,10 @@ final class Online
         RunRecorder $recorder,
         Closure $checkpoint,
         string $lane,
-        LocalSemaphore $staticSlots,
-        LocalSemaphore $deterministicSlots,
-        ?LocalSemaphore $sonnetSlots,
-        LocalSemaphore $dockerSlots,
+        AdjustableSemaphore $staticSlots,
+        AdjustableSemaphore $deterministicSlots,
+        ?AdjustableSemaphore $sonnetSlots,
+        AdjustableSemaphore $dockerSlots,
         ?SonnetPlanner $sonnetPlanner,
     ): array {
         $repositoryStarted = microtime(true);
@@ -816,9 +840,9 @@ final class Online
         Closure $checkpoint,
         bool $localTarget,
         string $lane,
-        LocalSemaphore $deterministicSlots,
-        ?LocalSemaphore $sonnetSlots,
-        LocalSemaphore $dockerSlots,
+        AdjustableSemaphore $deterministicSlots,
+        ?AdjustableSemaphore $sonnetSlots,
+        AdjustableSemaphore $dockerSlots,
         ?SonnetPlanner $sonnetPlanner,
     ): array {
         $findings = [];

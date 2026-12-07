@@ -3,8 +3,13 @@
 
 declare(strict_types=1);
 
+require_once dirname(__DIR__) . '/vendor/autoload.php';
+
 final class PsalmOnlineDashboard
 {
+    /** @var list<string> */
+    private const LANES = ['static', 'deterministic', 'sonnet', 'docker'];
+
     /** @var array<string, array{lane: string, phase: string, findings: int}> */
     private array $active = [];
 
@@ -34,6 +39,10 @@ final class PsalmOnlineDashboard
     private int $sonnetLimit = 2;
     private int $dockerLimit = 12;
     private int $currentEventTime = 0;
+    private ?float $cpuUsage = null;
+    private ?float $memoryUsage = null;
+    private string $selectedLane = 'static';
+    private bool $controlReady = false;
 
     /** @var array<string, true> */
     private array $exploitedFindings = [];
@@ -64,6 +73,25 @@ final class PsalmOnlineDashboard
             $this->sonnetLimit = self::integer($configuration, 'parallel_sonnet', $this->sonnetLimit);
             $this->dockerLimit = self::integer($configuration, 'parallel_docker', $this->dockerLimit);
             $this->activity('run initialized; discovering the seven-day inventory');
+            return;
+        }
+        if ($name === 'control.ready') {
+            $this->controlReady = true;
+            $this->applyLimits($event['limits'] ?? null);
+            return;
+        }
+        if ($name === 'resources') {
+            $this->cpuUsage = self::decimal($event['cpu'] ?? null);
+            $this->memoryUsage = self::decimal($event['memory'] ?? null);
+            $this->applyLimits($event['limits'] ?? null);
+            return;
+        }
+        if ($name === 'concurrency.changed') {
+            $this->applyLimits($event['limits'] ?? null);
+            $lane = is_string($event['lane'] ?? null) ? $event['lane'] : 'unknown';
+            $previous = self::integer($event, 'previous_limit', 0);
+            $limit = self::integer($event, 'limit', 0);
+            $this->activity('capacity changed · ' . $lane . ' ' . $previous . ' → ' . $limit);
             return;
         }
         if ($name === 'discovery.slice') {
@@ -191,6 +219,48 @@ final class PsalmOnlineDashboard
         }
     }
 
+    /** @psalm-capabilities read-props|write-this-props|write-refs */
+    public function selectLane(int $offset): void
+    {
+        $index = array_search($this->selectedLane, self::LANES, true);
+        $index = is_int($index) ? $index : 0;
+        $count = count(self::LANES);
+        if ($offset < 0) {
+            $index = $index === 0 ? $count - 1 : $index - 1;
+        } elseif ($offset > 0) {
+            $index = $index === $count - 1 ? 0 : $index + 1;
+        }
+        $this->selectedLane = self::LANES[$index];
+    }
+
+    /** @return array{lane: string, limit: int}|null */
+    public function adjustment(int $offset): ?array
+    {
+        if (!$this->controlReady) {
+            $this->activity('capacity control is not ready yet');
+            return null;
+        }
+        $limit = match ($this->selectedLane) {
+            'static' => $this->staticLimit,
+            'deterministic' => $this->deterministicLimit,
+            'sonnet' => $this->sonnetLimit,
+            'docker' => $this->dockerLimit,
+        };
+        $limit = min(64, max(1, $limit + $offset));
+        return ['lane' => $this->selectedLane, 'limit' => $limit];
+    }
+
+    public function controlFailed(string $message): void
+    {
+        $this->activity('capacity change failed · ' . $message);
+    }
+
+    /** @psalm-capabilities read-props|write-this-props|write-refs */
+    public function controlAccepted(mixed $limits): void
+    {
+        $this->applyLimits($limits);
+    }
+
     private function applyDecoded(mixed $decoded): void
     {
         if (is_array($decoded)) {
@@ -253,7 +323,7 @@ final class PsalmOnlineDashboard
         }
         $activityPanel = self::panel(' Activity ', $activityRows, $width, $activityHeight);
         $footer = self::fit(
-            'q close dashboard · h/? help · Ctrl-C in the Engine window stops safely · static findings never count as exploits',
+            '←/→ select · ↑/↓ or +/- adjust · q close · h/? help · Ctrl-C in Engine stops safely',
             $width,
         );
 
@@ -351,21 +421,24 @@ final class PsalmOnlineDashboard
         $columnWeights = [34, 14, 14, 14, 18];
         $laneLines = [
             self::columns(['Stage / lane', 'Queued', 'Active', 'Done', 'Capacity'], $columnWeights, $leftWidth - 2),
-            self::columns(['Static analysis', (string) $stats['static_waiting'],
+            self::columns([$this->laneLabel('static', 'Static analysis'), (string) $stats['static_waiting'],
                 (string) $stats['static_active'], (string) $this->scanned,
                 $this->staticLimit . ' workers'], $columnWeights, $leftWidth - 2),
-            self::columns(['Deterministic dynamic', (string) $stats['deterministic_queued'],
+            self::columns([$this->laneLabel('deterministic', 'Deterministic dynamic'),
+                (string) $stats['deterministic_queued'],
                 (string) $stats['deterministic_active'], (string) $this->deterministicDone,
                 $this->deterministicLimit . ' workers'], $columnWeights, $leftWidth - 2),
-            self::columns(['Sonnet 5.5 dynamic', (string) $stats['sonnet_queued'],
+            self::columns([$this->laneLabel('sonnet', 'Sonnet 5.5 dynamic'), (string) $stats['sonnet_queued'],
                 (string) $stats['sonnet_active'], (string) $this->sonnetDone,
                 $this->sonnetLimit . ' workers'], $columnWeights, $leftWidth - 2),
-            self::columns(['Docker verification', (string) $stats['verify_waiting'],
+            self::columns([$this->laneLabel('docker', 'Docker verification'), (string) $stats['verify_waiting'],
                 (string) $stats['verify_running'], (string) ($this->deterministicDone + $this->sonnetDone),
                 $this->dockerLimit . ' slots'], $columnWeights, $leftWidth - 2),
         ];
         $laneTitle = sprintf(
-            ' Verification · docker %d/%d (+%d queued) ',
+            ' Verification · CPU %s · RAM %s · docker %d/%d (+%d queued) ',
+            self::percentage($this->cpuUsage),
+            self::percentage($this->memoryUsage),
             $stats['verify_running'],
             $this->dockerLimit,
             $stats['verify_waiting'],
@@ -446,6 +519,24 @@ final class PsalmOnlineDashboard
         }
     }
 
+    /** @psalm-capabilities read-props */
+    private function laneLabel(string $lane, string $label): string
+    {
+        return ($this->selectedLane === $lane ? '▶ ' : '  ') . $label;
+    }
+
+    /** @psalm-capabilities read-props|write-this-props|write-refs */
+    private function applyLimits(mixed $limits): void
+    {
+        if (!is_array($limits)) {
+            return;
+        }
+        $this->staticLimit = self::integer($limits, 'static', $this->staticLimit);
+        $this->deterministicLimit = self::integer($limits, 'deterministic', $this->deterministicLimit);
+        $this->sonnetLimit = self::integer($limits, 'sonnet', $this->sonnetLimit);
+        $this->dockerLimit = self::integer($limits, 'docker', $this->dockerLimit);
+    }
+
     /**
      * @param array<array-key, mixed> $values
      * @psalm-pure
@@ -453,6 +544,18 @@ final class PsalmOnlineDashboard
     private static function integer(array $values, string $key, int $default): int
     {
         return is_int($values[$key] ?? null) ? $values[$key] : $default;
+    }
+
+    /** @psalm-pure */
+    private static function decimal(mixed $value): ?float
+    {
+        return is_float($value) || is_int($value) ? (float) $value : null;
+    }
+
+    /** @psalm-pure */
+    private static function percentage(?float $value): string
+    {
+        return $value === null ? '—' : number_format(100.0 * $value, 0) . '%';
     }
 
     /** @psalm-capabilities time */
@@ -542,6 +645,12 @@ final class PsalmOnlineDashboard
         $screen = str_replace(' PSALM ONLINE ', "\033[1;30;46m PSALM ONLINE $reset", $screen);
         $screen = str_replace($phase, "\033[1m$phase$reset", $screen);
         $screen = preg_replace_callback(
+            '/▶[^\n│]*/',
+            /** @param array<array-key, string> $match */
+            static fn(array $match): string => "\033[1;36m" . ($match[0] ?? '') . $reset,
+            $screen,
+        ) ?? $screen;
+        $screen = preg_replace_callback(
             '/█+/',
             /** @param array<array-key, string> $match */
             static fn(array $match): string => "\033[36m" . ($match[0] ?? '') . $reset,
@@ -570,6 +679,9 @@ final class PsalmOnlineDashboard
             'Keys',
             '  q         close this dashboard; the foreground engine keeps running',
             '  h / ?     show or hide this help',
+            '  ← / →     select the capacity row',
+            '  ↑ / ↓     increase or decrease the selected capacity',
+            '  + / -     increase or decrease the selected capacity',
             '  Ctrl-C    close this dashboard; use Ctrl-C in the Engine window to stop the run',
             '',
             'Pipeline',
@@ -577,7 +689,7 @@ final class PsalmOnlineDashboard
             '  Queued / Active / Done are driven by durable Psalm Online events, not process guesses.',
             '',
             'Where to improve identifies whether static scans, Docker verification or failures limit yield.',
-        ], $helpWidth, 14);
+        ], $helpWidth, 17);
         $left = str_repeat(' ', intdiv($width - $helpWidth, 2));
         $top = max(0, intdiv($height - count($help), 2));
         $screen = str_repeat("\n", $top)
@@ -633,6 +745,53 @@ function psalmOnlineDashboardEventsPath(mixed $runDirectory): string
         throw new InvalidArgumentException('Psalm Online events not found below: ' . $run);
     }
     return $events;
+}
+
+/** @psalm-impure */
+function psalmOnlineDashboardControlPath(string $runDirectory): string
+{
+    $temporaryDirectory = PHP_OS_FAMILY === 'Windows' ? sys_get_temp_dir() : '/tmp';
+    return $temporaryDirectory . '/psalm-online-control-'
+        . substr(hash('sha256', $runDirectory), 0, 24) . '/control.sock';
+}
+
+function psalmOnlineDashboardAdjust(
+    PsalmOnlineDashboard $dashboard,
+    string $controlPath,
+    int $offset,
+): void {
+    $request = $dashboard->adjustment($offset);
+    if ($request === null) {
+        return;
+    }
+    $client = null;
+    try {
+        $serializer = new Amp\Serialization\PassthroughSerializer();
+        $client = Amp\Ipc\connect(
+            $controlPath,
+            new Amp\TimeoutCancellation(2.0),
+            $serializer,
+            4_096,
+        );
+        $client->send(json_encode($request, JSON_THROW_ON_ERROR));
+        /** @var mixed $response */
+        $response = $client->receive(new Amp\TimeoutCancellation(2.0));
+        $decoded = is_string($response)
+            ? json_decode($response, true, 8, JSON_THROW_ON_ERROR)
+            : null;
+        if (!is_array($decoded) || ($decoded['ok'] ?? null) !== true) {
+            $error = is_array($decoded) && is_string($decoded['error'] ?? null)
+                ? $decoded['error']
+                : 'invalid response from engine';
+            $dashboard->controlFailed($error);
+            return;
+        }
+        $dashboard->controlAccepted($decoded['limits'] ?? null);
+    } catch (Throwable $error) {
+        $dashboard->controlFailed($error->getMessage());
+    } finally {
+        $client?->disconnect();
+    }
 }
 
 $arguments = is_array($argv ?? null) ? $argv : [];
@@ -696,6 +855,22 @@ while (true) {
         $showHelp = !$showHelp;
     } elseif (str_contains($input, "\033") && $showHelp) {
         $showHelp = false;
+    }
+    if (!$showHelp) {
+        if (str_contains($input, "\033[D")) {
+            $dashboard->selectLane(-1);
+        } elseif (str_contains($input, "\033[C")) {
+            $dashboard->selectLane(1);
+        }
+        $offset = str_contains($input, "\033[A") || str_contains($input, '+') ? 1 : 0;
+        $offset = str_contains($input, "\033[B") || str_contains($input, '-') ? -1 : $offset;
+        if ($offset !== 0) {
+            psalmOnlineDashboardAdjust(
+                $dashboard,
+                psalmOnlineDashboardControlPath(dirname($eventsPath)),
+                $offset,
+            );
+        }
     }
     fwrite(
         STDOUT,
