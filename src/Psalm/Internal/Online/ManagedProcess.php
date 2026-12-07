@@ -32,15 +32,14 @@ final class ManagedProcess
     {
         try {
             $exit_code = $this->process->join($cancellation);
+            $stdout = $this->stdout->await($cancellation);
+            $stderr = $this->stderr->await($cancellation);
         } catch (CancelledException $e) {
             ProcessGroup::kill($this->process);
             $this->stdout->ignore();
             $this->stderr->ignore();
             throw $e;
         }
-
-        $stdout = $this->stdout->await();
-        $stderr = $this->stderr->await();
 
         return new ProcessResult(
             $exit_code,
@@ -63,7 +62,7 @@ final class ManagedProcess
         if ($this->process->isRunning()) {
             ProcessGroup::kill($this->process);
         }
-
-        $this->join();
+        $this->stdout->ignore();
+        $this->stderr->ignore();
     }
 }

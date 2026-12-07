@@ -76,6 +76,8 @@ use const FILE_IGNORE_NEW_LINES;
 use const FILE_SKIP_EMPTY_LINES;
 use const JSON_THROW_ON_ERROR;
 use const PHP_BINARY;
+use const PHP_OS_FAMILY;
+use const SIGINT;
 use const SIGKILL;
 use const SIGTERM;
 
@@ -693,6 +695,30 @@ PHP);
         } finally {
             $filesystem->remove($workspace);
         }
+    }
+
+    public function testOnlineInterruptDoesNotWaitForInheritedProcessPipes(): void
+    {
+        if (PHP_OS_FAMILY === 'Windows') {
+            self::markTestSkipped('The inherited-pipe process uses a POSIX shell');
+        }
+        $runner = new ProcessRunner();
+        $running = async(static fn() => $runner->run(
+            ['/bin/sh', '-c', 'trap "" HUP; (trap "" HUP; sleep 2) & wait'],
+            __DIR__,
+            10,
+        ));
+        delay(0.05);
+        $started = microtime(true);
+        $runner->stopAll(SIGINT);
+
+        try {
+            $running->await(new TimeoutCancellation(1.0));
+            self::fail('The interrupted process completed normally');
+        } catch (RunInterrupted $error) {
+            self::assertSame(SIGINT, $error->signal);
+        }
+        self::assertLessThan(0.5, microtime(true) - $started);
     }
 
     public function testOnlineRetriesFailedRepositoryClone(): void

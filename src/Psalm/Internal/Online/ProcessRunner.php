@@ -6,6 +6,7 @@ namespace Psalm\Internal\Online;
 
 use Amp\ByteStream\ReadableStream;
 use Amp\CancelledException;
+use Amp\CompositeCancellation;
 use Amp\DeferredCancellation;
 use Amp\Process\ProcessException;
 use Amp\TimeoutCancellation;
@@ -25,8 +26,8 @@ use function hash_update;
 use function hrtime;
 use function implode;
 use function is_resource;
-use function strlen;
 use function spl_object_id;
+use function strlen;
 use function substr;
 
 /** @internal */
@@ -96,12 +97,23 @@ final class ProcessRunner
 
         try {
             try {
-                $result = $running->join(new TimeoutCancellation($effectiveTimeout));
+                $timeoutCancellation = new TimeoutCancellation($effectiveTimeout);
+                $cancellation = $ignoreRunDeadline
+                    ? $timeoutCancellation
+                    : new CompositeCancellation(
+                        $timeoutCancellation,
+                        $this->interruptCancellation->getCancellation(),
+                    );
+                $result = $running->join($cancellation);
                 if ($capture !== null) {
                     $this->recorder?->finishProcess($capture['id'], self::resultMetadata($result));
                 }
                 return $result;
             } catch (CancelledException $e) {
+                $previous = $e->getPrevious();
+                if ($previous instanceof RunInterrupted) {
+                    throw $previous;
+                }
                 $deadlineReached = !$ignoreRunDeadline && $this->runWindow?->expired() === true;
                 if ($capture !== null) {
                     $this->recorder?->finishProcess($capture['id'], [
