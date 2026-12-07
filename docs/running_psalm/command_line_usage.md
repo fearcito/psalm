@@ -54,6 +54,7 @@ original and reproduces the attack again. The source repository is never modifie
 ./vendor/bin/psalm online --repo=owner/repository --no-progress
 ./vendor/bin/psalm online --since=72h --limit=20
 ./vendor/bin/psalm online --since=1h --limit=100 --satori-sync
+./vendor/bin/psalm online --since=72h --limit=1000 --run-minutes=60 --run-drain-minutes=45
 ```
 
 With no `--repo` or `--repos-file`, discovery selects recently updated public PHP repositories through the
@@ -69,6 +70,10 @@ execution (`TaintedCallable`), local file inclusion (`TaintedInclude`), and SSRF
 `proven` only after the exploit/fix/restore proof sandwich passes. `--satori-sync` creates private Satori issues
 only for findings that have both a reproduced exploit and a proven fix; synchronization is idempotent for a
 repository, revision, evidence fingerprint, and patch. Use `psalm online --help` for all options.
+
+For a bounded production pass, `--run-minutes` includes the drain window. Psalm stops admitting repositories when
+`--run-drain-minutes` remain, lets the current repository's scan and proof sandwich finish, and caps child processes at
+the hard deadline. The final JSON records repositories that were not admitted.
 
 ## Statistics
 

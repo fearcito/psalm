@@ -31,6 +31,8 @@ final class Options
         public readonly int $scanTimeout,
         public readonly int $buildTimeout,
         public readonly int $verifyTimeout,
+        public readonly ?int $runMinutes,
+        public readonly int $runDrainMinutes,
         public readonly bool $fix,
         public readonly bool $satoriSync,
         public readonly string $satoriCli,
@@ -58,6 +60,8 @@ final class Options
         $scan_timeout = 300;
         $build_timeout = 600;
         $verify_timeout = 30;
+        $run_minutes = null;
+        $run_drain_minutes = 15;
         $fix = true;
         $satori_sync = false;
         $satori_cli = 'satori-v2';
@@ -104,6 +108,14 @@ final class Options
                     $build_timeout = self::positiveInteger($name, self::value($name, $inline, $arguments));
                     break;
 
+                case '--run-minutes':
+                    $run_minutes = self::positiveInteger($name, self::value($name, $inline, $arguments));
+                    break;
+
+                case '--run-drain-minutes':
+                    $run_drain_minutes = self::positiveInteger($name, self::value($name, $inline, $arguments));
+                    break;
+
                 case '--no-fix':
                     $fix = false;
                     break;
@@ -142,6 +154,10 @@ final class Options
             $output = $cwd . '/runs/psalm-online';
         }
 
+        if ($run_minutes !== null && $run_drain_minutes >= $run_minutes) {
+            throw new InvalidArgumentException('--run-drain-minutes must be smaller than --run-minutes');
+        }
+
         return new self(
             $repositories,
             $repositories_file,
@@ -151,6 +167,8 @@ final class Options
             $scan_timeout,
             $build_timeout,
             $verify_timeout,
+            $run_minutes,
+            $run_drain_minutes,
             $fix,
             $satori_sync,
             $satori_cli,

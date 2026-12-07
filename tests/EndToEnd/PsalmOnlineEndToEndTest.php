@@ -4,9 +4,12 @@ declare(strict_types=1);
 
 namespace Psalm\Tests\EndToEnd;
 
+use InvalidArgumentException;
 use PHPUnit\Framework\TestCase;
 use Psalm\Internal\Online\Options;
 use Psalm\Internal\Online\ProcessRunner;
+use Psalm\Internal\Online\RunDeadlineReached;
+use Psalm\Internal\Online\RunWindow;
 use Psalm\Internal\Online\SatoriSynchronizer;
 use Symfony\Component\Filesystem\Filesystem;
 
@@ -36,6 +39,79 @@ use const PHP_BINARY;
 final class PsalmOnlineEndToEndTest extends TestCase
 {
     use PsalmRunnerTrait;
+
+    public function testOnlineRunWindowClosesAdmissionAndCapsProcesses(): void
+    {
+        $clock = new class(1_000_000_000) {
+            public function __construct(public int $now)
+            {
+            }
+
+            /** @psalm-capabilities read-props */
+            public function read(): int
+            {
+                return $this->now;
+            }
+        };
+        $window = new RunWindow(60, 45, $clock->read(...));
+
+        self::assertFalse($window->admissionClosed());
+        self::assertFalse($window->expired());
+        self::assertSame(30.0, $window->limitTimeout(30));
+
+        $clock->now += 15_000_000_000;
+        self::assertTrue($window->admissionClosed());
+        self::assertFalse($window->expired());
+        self::assertSame(45.0, $window->remainingSeconds());
+
+        $clock->now += 45_000_000_000;
+        self::assertTrue($window->expired());
+        $cleanup = (new ProcessRunner($window))->run(
+            [PHP_BINARY, '-r', 'echo "clean";'],
+            __DIR__,
+            5,
+            ignoreRunDeadline: true,
+        );
+        self::assertSame('clean', $cleanup->stdout);
+
+        $this->expectException(RunDeadlineReached::class);
+        (new ProcessRunner($window))->run([PHP_BINARY, '-r', 'echo "late";'], __DIR__, 5);
+    }
+
+    public function testOnlineParsesAndValidatesRunWindowOptions(): void
+    {
+        $options = Options::parse([
+            'psalm',
+            'online',
+            '--run-minutes=60',
+            '--run-drain-minutes',
+            '45',
+        ]);
+        self::assertSame(60, $options->runMinutes);
+        self::assertSame(45, $options->runDrainMinutes);
+
+        $this->expectException(InvalidArgumentException::class);
+        Options::parse(['psalm', 'online', '--run-minutes=45', '--run-drain-minutes=45']);
+    }
+
+    public function testOnlineDeadlineKillsTheRunningProcess(): void
+    {
+        $clock = new class {
+            private int $now = 0;
+
+            /** @psalm-capabilities read-props|write-this-props */
+            public function read(): int
+            {
+                $current = $this->now;
+                $this->now = $this->now === 0 ? 1_999_000_000 : 2_000_000_000;
+                return $current;
+            }
+        };
+        $window = new RunWindow(2, 1, $clock->read(...));
+
+        $this->expectException(RunDeadlineReached::class);
+        (new ProcessRunner($window))->run([PHP_BINARY, '-r', 'usleep(100000);'], __DIR__, 5);
+    }
 
     public function testOnlineExploitsAndFixesAllFourFamilies(): void
     {

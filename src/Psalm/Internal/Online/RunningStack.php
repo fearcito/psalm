@@ -32,7 +32,7 @@ final class RunningStack
 
         foreach ($this->cleanup as $command) {
             try {
-                $this->processRunner->run($command, '/', $this->timeout);
+                $this->processRunner->run($command, '/', $this->timeout, ignoreRunDeadline: true);
             } catch (\Throwable) {
                 // Cleanup is best-effort. The original build, launch, or verification error is authoritative.
             }

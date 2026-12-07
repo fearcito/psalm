@@ -11,6 +11,8 @@ use Psalm\Internal\Online\Fixer;
 use Psalm\Internal\Online\Options;
 use Psalm\Internal\Online\ProcessRunner;
 use Psalm\Internal\Online\RepositoryManager;
+use Psalm\Internal\Online\RunDeadlineReached;
+use Psalm\Internal\Online\RunWindow;
 use Psalm\Internal\Online\SatoriSynchronizer;
 use Psalm\Internal\Online\Scanner;
 use Psalm\Internal\Online\StackLauncher;
@@ -23,6 +25,7 @@ use Throwable;
 use function array_count_values;
 use function array_filter;
 use function array_map;
+use function array_slice;
 use function array_values;
 use function bin2hex;
 use function chmod;
@@ -93,7 +96,10 @@ final class Online
             RepositoryManager::makeDirectory($artifacts);
             chmod($runDirectory, 0700);
 
-            $processRunner = new ProcessRunner();
+            $runWindow = $options->runMinutes === null
+                ? null
+                : RunWindow::fromMinutes($options->runMinutes, $options->runDrainMinutes);
+            $processRunner = new ProcessRunner($runWindow);
             $repositoryManager = new RepositoryManager($processRunner);
             $scanner = new Scanner($processRunner, $psalm, $options->scanTimeout);
             $verifier = new Verifier(
@@ -104,8 +110,24 @@ final class Online
             $targets = $repositoryManager->targets($options);
             $findings = [];
             $repositoryErrors = [];
+            $attemptedTargets = [];
+            $deadlineReached = false;
 
             foreach ($targets as $target) {
+                if ($runWindow?->expired()) {
+                    $deadlineReached = true;
+                    self::progress($options, 'run deadline reached');
+                    break;
+                }
+                if ($runWindow?->admissionClosed()) {
+                    self::progress(
+                        $options,
+                        'run draining; no new repositories will be admitted for the final '
+                            . $options->runDrainMinutes . ' minutes',
+                    );
+                    break;
+                }
+                $attemptedTargets[] = $target;
                 self::progress($options, 'materializing ' . $target);
                 try {
                     $checkout = $repositoryManager->materialize(
@@ -128,20 +150,43 @@ final class Online
                             $options,
                         );
                     }
+                } catch (RunDeadlineReached) {
+                    $deadlineReached = true;
+                    self::progress($options, 'run deadline reached while processing ' . $target);
+                    break;
                 } catch (Throwable $e) {
                     $repositoryErrors[] = ['repository' => $target, 'error' => $e->getMessage()];
                     self::progress($options, 'repository failed: ' . $target . ': ' . $e->getMessage());
                 }
             }
 
-            $document = self::document($runDirectory, $targets, $findings, $repositoryErrors);
-            if ($options->satoriSync) {
+            $document = self::document(
+                $runDirectory,
+                $attemptedTargets,
+                array_slice($targets, count($attemptedTargets)),
+                $findings,
+                $repositoryErrors,
+                $runWindow,
+            );
+            if ($options->satoriSync && !$deadlineReached) {
                 self::progress($options, 'synchronizing verified findings to Satori');
-                $document['satori'] = (new SatoriSynchronizer($processRunner))->synchronize(
-                    $document,
-                    $runDirectory,
-                    $options,
-                );
+                try {
+                    $document['satori'] = (new SatoriSynchronizer($processRunner))->synchronize(
+                        $document,
+                        $runDirectory,
+                        $options,
+                    );
+                } catch (RunDeadlineReached) {
+                    $deadlineReached = true;
+                    $document['satori'] = ['skipped' => true, 'reason' => 'run-deadline-reached'];
+                    self::progress($options, 'run deadline reached while synchronizing to Satori');
+                }
+            } elseif ($options->satoriSync) {
+                $document['satori'] = ['skipped' => true, 'reason' => 'run-deadline-reached'];
+            }
+            if ($runWindow !== null) {
+                $document['run_window'] = $runWindow->metadata();
+                $document['run_window']['deadline_reached'] = $deadlineReached || $runWindow->expired();
             }
             $json = json_encode($document, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR) . PHP_EOL;
             if (file_put_contents($runDirectory . DIRECTORY_SEPARATOR . 'run.json', $json) === false) {
@@ -182,6 +227,8 @@ final class Online
         $findingArtifacts = $artifacts . DIRECTORY_SEPARATOR . $fingerprint;
         RepositoryManager::makeDirectory($findingArtifacts);
 
+        $file = null;
+        $original = null;
         try {
             $file = self::findingFile($checkout, $finding);
             $original = file_get_contents($file);
@@ -300,6 +347,11 @@ final class Online
             ];
 
             return self::persistFinding($findingArtifacts, $finding);
+        } catch (RunDeadlineReached $e) {
+            if ($file !== null && $original !== null) {
+                file_put_contents($file, $original);
+            }
+            throw $e;
         } catch (Throwable $e) {
             if (str_starts_with($e->getMessage(), 'operational-failure:')) {
                 $finding['verification'] = [
@@ -362,6 +414,7 @@ final class Online
 
     /**
      * @param list<string> $targets
+     * @param list<string> $notAdmittedTargets
      * @param list<array<string, mixed>> $findings
      * @param list<array{repository: string, error: string}> $repositoryErrors
      * @return array<string, mixed>
@@ -369,8 +422,10 @@ final class Online
     private static function document(
         string $runDirectory,
         array $targets,
+        array $notAdmittedTargets,
         array $findings,
         array $repositoryErrors,
+        ?RunWindow $runWindow,
     ): array {
         $families = array_count_values(array_map(
             static fn(array $finding): string => (string) ($finding['family'] ?? 'unknown'),
@@ -389,13 +444,15 @@ final class Online
             static fn(array $finding): bool => ($finding['verification']['operational_failure'] ?? false) === true,
         ));
 
-        return [
+        $document = [
             'schema' => 'psalm-online/v1',
             'status' => $repositoryErrors === [] ? 'completed' : 'completed-with-errors',
             'artifacts' => $runDirectory,
             'repositories' => $targets,
+            'not_admitted_repositories' => $notAdmittedTargets,
             'summary' => [
                 'repositories' => count($targets),
+                'not_admitted_repositories' => count($notAdmittedTargets),
                 'static_findings' => count($findings),
                 'exploited' => $exploited,
                 'proven_fixes' => $fixed,
@@ -405,6 +462,11 @@ final class Online
             'repository_errors' => $repositoryErrors,
             'findings' => $findings,
         ];
+        if ($runWindow !== null) {
+            $document['run_window'] = $runWindow->metadata();
+        }
+
+        return $document;
     }
 
     private static function progress(Options $options, string $message): void
@@ -450,6 +512,8 @@ Options:
   --scan-timeout=SECONDS   Timeout for each static scan (default: 300)
   --build-timeout=SECONDS  Timeout for building the repository's real stack (default: 600)
   --verify-timeout=SECONDS Timeout for each runtime action (default: 30)
+  --run-minutes=MINUTES    Bound the complete run to this many minutes
+  --run-drain-minutes=MIN  Stop admitting repositories this long before the deadline (default: 15)
   --no-fix                 Verify findings without synthesizing fixes
   --satori-sync            Create private Satori issues for verified exploits
   --satori-cli=COMMAND     Satori CLI executable (default: satori-v2)

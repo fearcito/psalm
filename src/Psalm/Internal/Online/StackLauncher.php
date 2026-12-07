@@ -129,7 +129,12 @@ final class StackLauncher
                     // The commands the declared strategy added come first in $cleanup.
                     foreach (array_slice($cleanup, 0, count($cleanup) - count($base)) as $command) {
                         try {
-                            $this->processRunner->run($command, $root, $this->launchTimeout);
+                            $this->processRunner->run(
+                                $command,
+                                $root,
+                                $this->launchTimeout,
+                                ignoreRunDeadline: true,
+                            );
                         } catch (Throwable) {
                         }
                     }
@@ -166,7 +171,12 @@ final class StackLauncher
         } catch (Throwable $e) {
             foreach ($cleanup as $command) {
                 try {
-                    $this->processRunner->run($command, $root, $this->launchTimeout);
+                    $this->processRunner->run(
+                        $command,
+                        $root,
+                        $this->launchTimeout,
+                        ignoreRunDeadline: true,
+                    );
                 } catch (Throwable) {
                 }
             }

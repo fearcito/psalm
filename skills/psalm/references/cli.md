@@ -17,6 +17,10 @@ durable private artifact root; `--no-fix` only verifies; `--no-progress` keeps s
 use the `psalm-online/v1` schema. `--satori-sync` idempotently publishes only locally reproduced findings whose
 fix also passed the full proof sandwich. The supplied repository is not modified.
 
+Use `--run-minutes=N --run-drain-minutes=M` for a bounded discovery pass. The total includes the drain window; Psalm
+stops admitting repositories when `M` minutes remain, finishes the in-flight repository, and caps child processes at
+the hard deadline. The JSON lists targets that were discovered but not admitted.
+
 ## Output formats
 
 | `--output-format=` | For |
