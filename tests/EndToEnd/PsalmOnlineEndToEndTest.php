@@ -8,29 +8,37 @@ use InvalidArgumentException;
 use PHPUnit\Framework\TestCase;
 use Psalm\Internal\Online\Options;
 use Psalm\Internal\Online\ProcessRunner;
+use Psalm\Internal\Online\PublicReport;
 use Psalm\Internal\Online\RunDeadlineReached;
+use Psalm\Internal\Online\RunRecorder;
 use Psalm\Internal\Online\RunWindow;
 use Psalm\Internal\Online\SatoriSynchronizer;
 use Psalm\Internal\Online\Scanner;
 use Symfony\Component\Filesystem\Filesystem;
 
 use function array_column;
+use function array_filter;
 use function array_keys;
 use function array_unique;
 use function bin2hex;
 use function chmod;
 use function dirname;
+use function file_get_contents;
 use function file_put_contents;
+use function filesize;
 use function glob;
+use function hash;
 use function hash_file;
 use function is_array;
 use function is_string;
 use function json_decode;
+use function json_encode;
 use function ksort;
 use function random_bytes;
 use function sort;
 use function str_repeat;
 use function str_replace;
+use function strlen;
 use function substr_count;
 use function sys_get_temp_dir;
 
@@ -113,6 +121,251 @@ final class PsalmOnlineEndToEndTest extends TestCase
 
         $this->expectException(RunDeadlineReached::class);
         (new ProcessRunner($window))->run([PHP_BINARY, '-r', 'usleep(100000);'], __DIR__, 5);
+    }
+
+    public function testOnlineBoundsAndRecordsProcessOutput(): void
+    {
+        $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnline-' . bin2hex(random_bytes(8));
+        $filesystem = new Filesystem();
+        $filesystem->mkdir($workspace);
+        $script = $workspace . DIRECTORY_SEPARATOR . 'output.php';
+        file_put_contents($script, <<<'PHP'
+        <?php
+        for ($i = 0; $i < 4_200; $i++) {
+            fwrite(STDOUT, str_repeat('o', 1_000));
+            fwrite(STDERR, str_repeat('e', 1_000));
+        }
+        PHP);
+
+        try {
+            $recorder = new RunRecorder($workspace . DIRECTORY_SEPARATOR . 'run');
+            $result = (new ProcessRunner(null, $recorder))->run(
+                [PHP_BINARY, $script],
+                $workspace,
+                30,
+                ['PSALM_ONLINE_TEST_SECRET' => 'must-not-be-recorded'],
+            );
+
+            self::assertSame(4_200_000, $result->stdoutBytes);
+            self::assertSame(4_200_000, $result->stderrBytes);
+            self::assertSame(4_000_000, strlen($result->stdout));
+            self::assertSame(4_000_000, strlen($result->stderr));
+            self::assertTrue($result->stdoutTruncated);
+            self::assertTrue($result->stderrTruncated);
+            self::assertSame(hash('sha256', str_repeat('o', 4_200_000)), $result->stdoutSha256);
+            self::assertSame(hash('sha256', str_repeat('e', 4_200_000)), $result->stderrSha256);
+            self::assertIsString($result->stdoutLog);
+            self::assertIsString($result->stderrLog);
+            self::assertSame(4_000_000, filesize($workspace . '/run/' . $result->stdoutLog));
+            self::assertSame(4_000_000, filesize($workspace . '/run/' . $result->stderrLog));
+            $events = file_get_contents($workspace . '/run/events.ndjson');
+            self::assertIsString($events);
+            self::assertStringContainsString('"event":"process.started"', $events);
+            self::assertStringContainsString('"event":"process.finished"', $events);
+            self::assertStringContainsString('PSALM_ONLINE_TEST_SECRET', $events);
+            self::assertStringNotContainsString('must-not-be-recorded', $events);
+        } finally {
+            $filesystem->remove($workspace);
+        }
+    }
+
+    public function testOnlinePublicReportOmitsPrivateRuntimeEvidence(): void
+    {
+        $report = PublicReport::sanitize([
+            'schema' => 'psalm-online/v1',
+            'artifacts' => '/private/run',
+            'repository_errors' => [[
+                'repository' => 'acme/app',
+                'error' => 'secret process output',
+                'reason_code' => 'repository/failed',
+            ]],
+            'diagnostics' => [[
+                'id' => 'diagnostic-1',
+                'reason_code' => 'verify/failed',
+                'class' => 'RuntimeException',
+                'message' => 'secret exception',
+                'artifact' => 'diagnostics/diagnostic-1.json',
+            ]],
+            'findings' => [[
+                'input' => ['companion_parameters' => ['password' => 'hunter2']],
+                'verification' => [
+                    'exploited' => true,
+                    'attack_sink_reached' => true,
+                    'causal_effect_observed' => true,
+                    'benign_control_passed' => true,
+                    'attack_parameters' => ['password' => 'hunter2'],
+                    'control_parameters' => ['password' => 'control-secret'],
+                    'nonce' => 'private-nonce',
+                    'reflection' => [
+                        'parameters' => ['password' => 'hunter2'],
+                        'evidence' => 'raw response',
+                        'response_sha256' => 'reflection-hash',
+                    ],
+                    'proof' => [
+                        'command' => 'curl --data password=hunter2',
+                        'stdout' => 'raw HTTP response',
+                        'output_safety' => 'oracle-proof',
+                    ],
+                    'stack' => ['declared_build_failure' => 'secret build output'],
+                ],
+            ]],
+        ]);
+        $json = json_encode($report, JSON_THROW_ON_ERROR);
+
+        self::assertStringNotContainsString('hunter2', $json);
+        self::assertStringNotContainsString('control-secret', $json);
+        self::assertStringNotContainsString('raw HTTP response', $json);
+        self::assertStringNotContainsString('secret process output', $json);
+        self::assertStringNotContainsString('/private/run', $json);
+        $findings = $report['findings'] ?? null;
+        self::assertIsArray($findings);
+        $finding = $findings[0] ?? null;
+        self::assertIsArray($finding);
+        $verification = $finding['verification'] ?? null;
+        self::assertIsArray($verification);
+        $proof = $verification['proof'] ?? null;
+        self::assertIsArray($proof);
+        self::assertSame('verifier-facts', $proof['output_safety'] ?? null);
+        $proofStdout = $proof['stdout'] ?? null;
+        self::assertIsString($proofStdout);
+        self::assertStringContainsString(
+            'causal effect observed: yes',
+            $proofStdout,
+        );
+    }
+
+    public function testOnlinePersistsDiagnosticsAndFailsIncompleteRuns(): void
+    {
+        $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnline-' . bin2hex(random_bytes(8));
+        $filesystem = new Filesystem();
+        $filesystem->mkdir($workspace);
+
+        try {
+            $process = self::newProcess(
+                [
+                    PHP_BINARY,
+                    $this->psalm,
+                    'online',
+                    '--repo=not a valid repository',
+                    '--out=' . $workspace,
+                    '--limit=1',
+                    '--no-progress',
+                ],
+                dirname($this->psalm),
+                self::agentEnvVarsToUnset(),
+            );
+            $process->run();
+
+            self::assertSame(1, $process->getExitCode());
+            /** @var mixed $public */
+            $public = json_decode($process->getOutput(), true, 512, JSON_THROW_ON_ERROR);
+            self::assertIsArray($public);
+            self::assertSame('completed-with-errors', $public['status'] ?? null);
+            $publicErrors = $public['repository_errors'] ?? null;
+            self::assertIsArray($publicErrors);
+            $publicError = $publicErrors[0] ?? null;
+            self::assertIsArray($publicError);
+            self::assertSame('repository/failed', $publicError['reason_code'] ?? null);
+            self::assertArrayNotHasKey('error', $publicError);
+            $publicRuns = $public['repository_runs'] ?? null;
+            self::assertIsArray($publicRuns);
+            $publicRun = $publicRuns[0] ?? null;
+            self::assertIsArray($publicRun);
+            self::assertFalse($publicRun['declared_compose_allowed'] ?? true);
+
+            $runs = glob($workspace . '/runs/*');
+            self::assertIsArray($runs);
+            self::assertCount(1, $runs);
+            $run = $runs[0];
+            self::assertFileExists($run . '/run.partial.json');
+            self::assertFileExists($run . '/run.json');
+            self::assertFileExists($run . '/report.json');
+            /** @var mixed $private */
+            $private = json_decode((string) file_get_contents($run . '/run.json'), true, 512, JSON_THROW_ON_ERROR);
+            self::assertIsArray($private);
+            $privateErrors = $private['repository_errors'] ?? null;
+            self::assertIsArray($privateErrors);
+            $privateError = $privateErrors[0] ?? null;
+            self::assertIsArray($privateError);
+            $privateErrorMessage = $privateError['error'] ?? null;
+            self::assertIsString($privateErrorMessage);
+            self::assertStringContainsString(
+                'Remote repositories must use',
+                $privateErrorMessage,
+            );
+            $diagnostic = $private['diagnostics'][0]['artifact'] ?? null;
+            self::assertIsString($diagnostic);
+            /** @var mixed $detail */
+            $detail = json_decode(
+                (string) file_get_contents($run . DIRECTORY_SEPARATOR . $diagnostic),
+                true,
+                512,
+                JSON_THROW_ON_ERROR,
+            );
+            self::assertIsArray($detail);
+            self::assertNotEmpty($detail['exceptions'][0]['trace'] ?? []);
+            $events = (string) file_get_contents($run . '/events.ndjson');
+            self::assertStringContainsString('"event":"repository.failed"', $events);
+            self::assertStringContainsString('"event":"run.finished"', $events);
+        } finally {
+            $filesystem->remove($workspace);
+        }
+    }
+
+    public function testOnlineStaticOnlyProducesV1WithoutStartingDocker(): void
+    {
+        $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnline-' . bin2hex(random_bytes(8));
+        $source = $workspace . DIRECTORY_SEPARATOR . 'source';
+        $output = $workspace . DIRECTORY_SEPARATOR . 'output';
+        $filesystem = new Filesystem();
+        $filesystem->mkdir($source);
+        file_put_contents(
+            $source . DIRECTORY_SEPARATOR . 'index.php',
+            '<?php echo shell_exec($_GET[\'command\']);',
+        );
+
+        try {
+            $process = self::newProcess(
+                [
+                    PHP_BINARY,
+                    $this->psalm,
+                    'online',
+                    '--repo=' . $source,
+                    '--out=' . $output,
+                    '--limit=1',
+                    '--static-only',
+                    '--no-progress',
+                ],
+                dirname($this->psalm),
+                self::agentEnvVarsToUnset(),
+            );
+            $process->mustRun();
+
+            /** @var mixed $report */
+            $report = json_decode($process->getOutput(), true, 512, JSON_THROW_ON_ERROR);
+            self::assertIsArray($report);
+            self::assertSame('psalm-online/v1', $report['schema'] ?? null);
+            self::assertSame('completed', $report['status'] ?? null);
+            self::assertSame(1, $report['summary']['static_findings'] ?? null);
+            $findings = $report['findings'] ?? null;
+            self::assertIsArray($findings);
+            $finding = $findings[0] ?? null;
+            self::assertIsArray($finding);
+            $verification = $finding['verification'] ?? null;
+            self::assertIsArray($verification);
+            self::assertFalse($verification['supported'] ?? true);
+            self::assertSame(
+                'runtime-verification-disabled',
+                $verification['reason'] ?? null,
+            );
+            $runs = glob($output . '/runs/*');
+            self::assertIsArray($runs);
+            self::assertCount(1, $runs);
+            $events = (string) file_get_contents($runs[0] . '/events.ndjson');
+            self::assertStringNotContainsString('"command":["docker"', $events);
+        } finally {
+            $filesystem->remove($workspace);
+        }
     }
 
     public function testOnlineScannerWritesOnlySupportedIssuesToAReport(): void
@@ -243,6 +496,26 @@ final class PsalmOnlineEndToEndTest extends TestCase
             self::assertSame(5, $decoded['summary']['proven_fixes'] ?? null);
             self::assertSame([], $decoded['repository_errors'] ?? null);
 
+            $runs = glob($output . DIRECTORY_SEPARATOR . 'runs' . DIRECTORY_SEPARATOR . '*');
+            self::assertIsArray($runs);
+            self::assertCount(1, $runs);
+            /** @var mixed $private */
+            $private = json_decode(
+                (string) file_get_contents($runs[0] . DIRECTORY_SEPARATOR . 'run.json'),
+                true,
+                512,
+                JSON_THROW_ON_ERROR,
+            );
+            self::assertIsArray($private);
+            $privateFindings = [];
+            $rawPrivateFindings = $private['findings'] ?? null;
+            self::assertIsArray($rawPrivateFindings);
+            foreach (array_filter($rawPrivateFindings, is_array(...)) as $privateFinding) {
+                if (is_string($privateFinding['fingerprint'] ?? null)) {
+                    $privateFindings[$privateFinding['fingerprint']] = $privateFinding;
+                }
+            }
+
             $findings = $decoded['findings'] ?? null;
             self::assertIsArray($findings);
             $families = array_unique(array_column($findings, 'family'));
@@ -264,12 +537,22 @@ final class PsalmOnlineEndToEndTest extends TestCase
                 }
                 $stack = $verification['stack'] ?? null;
                 $proof = $verification['proof'] ?? null;
+                $fingerprint = is_string($finding['fingerprint'] ?? null) ? $finding['fingerprint'] : '';
+                $privateFinding = is_array($privateFindings[$fingerprint] ?? null)
+                    ? $privateFindings[$fingerprint]
+                    : [];
+                $privateVerification = is_array($privateFinding['verification'] ?? null)
+                    ? $privateFinding['verification']
+                    : [];
+                $privateProof = is_array($privateVerification['proof'] ?? null)
+                    ? $privateVerification['proof']
+                    : [];
                 if (!is_array($stack) || !is_array($proof)) {
                     self::fail('Psalm online verification must contain its stack and proof');
                 }
                 $affected = is_string($finding['affected'] ?? null) ? $finding['affected'] : '';
-                $proofCommand = is_string($proof['command'] ?? null) ? $proof['command'] : '';
-                $proofOutput = is_string($proof['stdout'] ?? null) ? $proof['stdout'] : '';
+                $proofCommand = is_string($privateProof['command'] ?? null) ? $privateProof['command'] : '';
+                $proofOutput = is_string($privateProof['stdout'] ?? null) ? $privateProof['stdout'] : '';
                 $family = is_string($finding['family'] ?? null) ? $finding['family'] : '';
                 self::assertTrue($verification['exploited'] ?? false);
                 self::assertTrue($verification['causal_effect_observed'] ?? false);
@@ -280,7 +563,10 @@ final class PsalmOnlineEndToEndTest extends TestCase
                 self::assertStringContainsString('[2]', $affected);
                 self::assertStringContainsString('VULNERABLE:', $affected);
                 self::assertStringContainsString('--data-urlencode', $proofCommand);
-                self::assertSame('oracle-proof', $proof['output_safety'] ?? null);
+                self::assertSame('verifier-facts', $proof['output_safety'] ?? null);
+                self::assertTrue($proof['command_redacted'] ?? false);
+                self::assertArrayNotHasKey('command', $proof);
+                self::assertArrayNotHasKey('attack_parameters', $verification);
                 self::assertStringContainsString('=== Raw sandbox evidence ===', $proofOutput);
                 self::assertStringContainsString('=== Verification facts ===', $proofOutput);
                 self::assertStringContainsString('=== Raw HTTP response (bounded to 8000 bytes) ===', $proofOutput);
@@ -344,9 +630,22 @@ final class PsalmOnlineEndToEndTest extends TestCase
             $decoded = json_decode($process->getOutput(), true, 512, JSON_THROW_ON_ERROR);
             self::assertIsArray($decoded);
             self::assertSame([], $decoded['repository_errors'] ?? null);
+            $runs = glob($workspace . '/runs/runs/*');
+            self::assertIsArray($runs);
+            self::assertCount(1, $runs);
+            /** @var mixed $private */
+            $private = json_decode(
+                (string) file_get_contents($runs[0] . '/run.json'),
+                true,
+                512,
+                JSON_THROW_ON_ERROR,
+            );
+            self::assertIsArray($private);
             $findings = [];
-            foreach (is_array($decoded['findings'] ?? null) ? $decoded['findings'] : [] as $finding) {
-                if (is_array($finding) && is_string($finding['file'] ?? null)) {
+            $rawPrivateFindings = $private['findings'] ?? null;
+            self::assertIsArray($rawPrivateFindings);
+            foreach (array_filter($rawPrivateFindings, is_array(...)) as $finding) {
+                if (is_string($finding['file'] ?? null)) {
                     $findings[$finding['file']] = $finding;
                 }
             }

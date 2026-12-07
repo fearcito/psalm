@@ -115,8 +115,12 @@ final class Verifier
      *     stack: array<string, scalar|null>
      * }
      */
-    public function verify(array $finding, string $root, string $proofDirectory): array
-    {
+    public function verify(
+        array $finding,
+        string $root,
+        string $proofDirectory,
+        bool $allowDeclaredCompose = false,
+    ): array {
         $input = $finding['input'] ?? null;
         $family = $finding['family'] ?? null;
         $file = $finding['file'] ?? null;
@@ -156,7 +160,13 @@ final class Verifier
             . 'psalm-online-probe-' . $nonce . '.php';
         try {
             self::writeProbe($root, $probe, $nonce);
-            $stack = $this->stackLauncher->launch($root, $proofDirectory, $callbackRouter, $finding);
+            $stack = $this->stackLauncher->launch(
+                $root,
+                $proofDirectory,
+                $callbackRouter,
+                $finding,
+                $allowDeclaredCompose,
+            );
             try {
                 $this->awaitServer($stack->port);
                 $attempts = $this->payloads(

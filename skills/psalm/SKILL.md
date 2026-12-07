@@ -82,7 +82,8 @@ vendor/bin/psalm --no-progress --output-format=compact src/Foo.php src/Bar.php
   exploit/fix/restore proof sandwich. `--satori-sync` publishes only findings with both a reproduced exploit and
   a proven fix. Its stdout is `psalm-online/v1` JSON; see [references/cli.md](references/cli.md). Bound discovery with
   `--run-minutes=N --run-drain-minutes=M`; the total includes the drain, and Psalm stops admitting repositories when
-  the drain starts.
+  the drain starts. Use `--static-only` when the scanner has no isolated Docker daemon. Only a `completed` report
+  exits `0`; private diagnostics and process logs stay under the run directory.
 - After changing `psalm.xml`, stubs or `composer.json`, add `--no-cache` once.
 - Other output formats (`count`, `json-summary`, `by-issue-level`), cache and threads, `--stats`,
   `--show-info`, `--find-references-to`: [references/cli.md](references/cli.md).

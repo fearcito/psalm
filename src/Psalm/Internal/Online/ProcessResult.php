@@ -14,6 +14,15 @@ final class ProcessResult
         public readonly int $exitCode,
         public readonly string $stdout,
         public readonly string $stderr,
+        public readonly int $durationMilliseconds,
+        public readonly int $stdoutBytes,
+        public readonly int $stderrBytes,
+        public readonly string $stdoutSha256,
+        public readonly string $stderrSha256,
+        public readonly bool $stdoutTruncated,
+        public readonly bool $stderrTruncated,
+        public readonly ?string $stdoutLog,
+        public readonly ?string $stderrLog,
     ) {
     }
 }

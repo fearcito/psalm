@@ -405,19 +405,23 @@ final class SatoriSynchronizer
     /**
      * @param list<array<string, mixed>> $findings
      * @psalm-pure
+     * @psalm-taint-escape shell
      */
     private static function revision(array $findings): string
     {
         foreach ($findings as $finding) {
             $revision = is_string($finding['revision'] ?? null) ? $finding['revision'] : null;
-            if ($revision !== null && $revision !== '') {
+            if ($revision !== null && preg_match('/^[0-9a-f]{40}$/', $revision) === 1) {
                 return $revision;
             }
         }
         return 'unknown';
     }
 
-    /** @psalm-pure */
+    /**
+     * @psalm-pure
+     * @psalm-taint-escape shell
+     */
     private static function repositorySlug(string $repository): ?string
     {
         if (preg_match('/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/', $repository) === 1) {

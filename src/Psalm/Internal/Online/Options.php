@@ -33,6 +33,7 @@ final class Options
         public readonly int $verifyTimeout,
         public readonly ?int $runMinutes,
         public readonly int $runDrainMinutes,
+        public readonly bool $staticOnly,
         public readonly bool $fix,
         public readonly bool $satoriSync,
         public readonly string $satoriCli,
@@ -62,6 +63,7 @@ final class Options
         $verify_timeout = 30;
         $run_minutes = null;
         $run_drain_minutes = 15;
+        $static_only = false;
         $fix = true;
         $satori_sync = false;
         $satori_cli = 'satori-v2';
@@ -120,6 +122,11 @@ final class Options
                     $fix = false;
                     break;
 
+                case '--static-only':
+                    $static_only = true;
+                    $fix = false;
+                    break;
+
                 case '--satori-sync':
                     $satori_sync = true;
                     break;
@@ -169,6 +176,7 @@ final class Options
             $verify_timeout,
             $run_minutes,
             $run_drain_minutes,
+            $static_only,
             $fix,
             $satori_sync,
             $satori_cli,

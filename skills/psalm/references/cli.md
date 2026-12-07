@@ -13,9 +13,15 @@ the control still works, and restoring the original reproduces the exploit. It c
 execution, attacker-controlled callable execution, local file inclusion, and SSRF.
 
 Use repeated `--repo`, `--repos-file`, or GitHub discovery with `--since=72h --limit=20`. `--out` selects the
-durable private artifact root; `--no-fix` only verifies; `--no-progress` keeps stderr empty. Stdout and `run.json`
-use the `psalm-online/v1` schema. `--satori-sync` idempotently publishes only locally reproduced findings whose
-fix also passed the full proof sandwich. The supplied repository is not modified.
+durable private artifact root; `--no-fix` only verifies; `--no-progress` keeps stderr empty. Stdout and `report.json`
+use the redacted `psalm-online/v1` schema. Private raw evidence stays in `run.json`; phase events, atomic checkpoints,
+bounded process logs, byte counts, hashes and exception stacks stay beside it. `--satori-sync` idempotently publishes
+only locally reproduced findings whose fix also passed the full proof sandwich. The supplied repository is not
+modified.
+
+Use `--static-only` to emit the same schema without executing repository code. Remote and discovered repositories
+never run their Compose model against the Docker daemon; only an explicitly selected local path can use its Compose
+file. A terminal state other than `completed` exits nonzero, including repository errors and the hard deadline.
 
 Use `--run-minutes=N --run-drain-minutes=M` for a bounded discovery pass. The total includes the drain window; Psalm
 stops admitting repositories when `M` minutes remain, finishes the in-flight repository, and caps child processes at

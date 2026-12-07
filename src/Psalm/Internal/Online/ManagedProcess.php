@@ -10,17 +10,21 @@ use Amp\Future;
 use Amp\Process\Process;
 use Psalm\Internal\Mcp\ProcessGroup;
 
+use function hrtime;
+use function round;
+
 /** @internal */
 final class ManagedProcess
 {
     /**
-     * @param Future<string> $stdout
-     * @param Future<string> $stderr
+     * @param Future<ProcessOutput> $stdout
+     * @param Future<ProcessOutput> $stderr
      */
     public function __construct(
         private readonly Process $process,
         private readonly Future $stdout,
         private readonly Future $stderr,
+        private readonly int $startedAt,
     ) {
     }
 
@@ -35,7 +39,23 @@ final class ManagedProcess
             throw $e;
         }
 
-        return new ProcessResult($exit_code, $this->stdout->await(), $this->stderr->await());
+        $stdout = $this->stdout->await();
+        $stderr = $this->stderr->await();
+
+        return new ProcessResult(
+            $exit_code,
+            $stdout->contents,
+            $stderr->contents,
+            (int) round((hrtime(true) - $this->startedAt) / 1_000_000),
+            $stdout->bytes,
+            $stderr->bytes,
+            $stdout->sha256,
+            $stderr->sha256,
+            $stdout->truncated,
+            $stderr->truncated,
+            $stdout->log,
+            $stderr->log,
+        );
     }
 
     public function stop(): ProcessResult

@@ -55,18 +55,24 @@ original and reproduces the attack again. The source repository is never modifie
 ```bash
 ./vendor/bin/psalm online --repo=. --out=./runs/psalm-online
 ./vendor/bin/psalm online --repo=owner/repository --no-progress
+./vendor/bin/psalm online --repo=. --static-only --no-progress
 ./vendor/bin/psalm online --since=72h --limit=20
 ./vendor/bin/psalm online --since=1h --limit=100 --satori-sync
 ./vendor/bin/psalm online --since=72h --limit=1000 --run-minutes=60 --run-drain-minutes=45
 ```
 
 With no `--repo` or `--repos-file`, discovery selects recently updated public PHP repositories through the
-GitHub CLI. The final stdout document uses the `psalm-online/v1` JSON schema; progress goes to stderr, and the
-private run directory contains copied checkouts, proof artifacts, patches, and `run.json`.
+GitHub CLI. The final stdout document and `report.json` use the redacted `psalm-online/v1` JSON schema, while
+progress goes to stderr. The private run directory contains copied checkouts, proof artifacts, patches, bounded
+process logs, full `run.json`, append-only `events.ndjson`, and the atomically replaced `run.partial.json`.
+`--static-only` emits the same schema without executing repository code, for disposable scanners that do not have
+an isolated Docker daemon.
 
-Psalm runs the application with the repository's Compose file or Dockerfile. If there is none, or it fails to build,
-Psalm generates an Apache container on the newest PHP version that still has every core function the code calls (5.6
-for `mysql_*()`, 7.4 for `each()`). The stack's `strategy` in the report says which one ran.
+For a local repository selected by path, Psalm can run the application with its Compose file or Dockerfile. Remote
+and discovered repositories cannot supply Compose privileges, host mounts, namespaces, devices, or capabilities;
+Psalm ignores their Compose file and uses a constrained Dockerfile or generated PHP adapter instead. If there is no
+usable declared image, Psalm generates an Apache container on the newest PHP version that still has every core
+function the code calls (5.6 for `mysql_*()`, 7.4 for `each()`). The stack's `strategy` says which one ran.
 
 The first deterministic operators cover OS command execution (`TaintedShell`), attacker-controlled callable
 execution (`TaintedCallable`), local file inclusion (`TaintedInclude`), and SSRF (`TaintedSSRF`). A fix is marked
@@ -77,6 +83,8 @@ repository, revision, evidence fingerprint, and patch. Use `psalm online --help`
 For a bounded production pass, `--run-minutes` includes the drain window. Psalm stops admitting repositories when
 `--run-drain-minutes` remain, lets the current repository's scan and proof sandwich finish, and caps child processes at
 the hard deadline. The final JSON records repositories that were not admitted.
+The terminal status is `completed`, `completed-with-errors`, `deadline-reached`, `interrupted`, or `failed`. Only
+`completed` exits with status `0`; this prevents an incomplete empty report from being imported as a clean scan.
 
 ## Statistics
 

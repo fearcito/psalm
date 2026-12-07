@@ -138,6 +138,12 @@ final class RepositoryManager
         return $revision;
     }
 
+    public static function isLocalTarget(string $target): bool
+    {
+        $local = realpath($target);
+        return $local !== false && is_dir($local);
+    }
+
     /**
      * @return list<string>
      */

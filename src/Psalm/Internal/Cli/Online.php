@@ -10,8 +10,10 @@ use Psalm\Internal\Mcp\ProcessGroup;
 use Psalm\Internal\Online\Fixer;
 use Psalm\Internal\Online\Options;
 use Psalm\Internal\Online\ProcessRunner;
+use Psalm\Internal\Online\PublicReport;
 use Psalm\Internal\Online\RepositoryManager;
 use Psalm\Internal\Online\RunDeadlineReached;
+use Psalm\Internal\Online\RunRecorder;
 use Psalm\Internal\Online\RunWindow;
 use Psalm\Internal\Online\SatoriSynchronizer;
 use Psalm\Internal\Online\Scanner;
@@ -27,6 +29,7 @@ use function array_filter;
 use function array_map;
 use function array_slice;
 use function array_values;
+use function basename;
 use function bin2hex;
 use function chmod;
 use function count;
@@ -40,12 +43,14 @@ use function is_array;
 use function is_file;
 use function is_string;
 use function json_encode;
+use function microtime;
 use function random_bytes;
 use function realpath;
 use function str_starts_with;
 use function trim;
 
 use const DIRECTORY_SEPARATOR;
+use const JSON_INVALID_UTF8_SUBSTITUTE;
 use const JSON_PRETTY_PRINT;
 use const JSON_THROW_ON_ERROR;
 use const JSON_UNESCAPED_SLASHES;
@@ -79,6 +84,7 @@ final class Online
      */
     public static function run(array $argv): int
     {
+        $recorder = null;
         try {
             $options = Options::parse(array_values($argv));
             if ($options->help) {
@@ -96,10 +102,27 @@ final class Online
             RepositoryManager::makeDirectory($artifacts);
             chmod($runDirectory, 0700);
 
+            $recorder = new RunRecorder($runDirectory);
+            $recorder->installFailureHandlers(static function (): void {
+            });
+            $run = [
+                'id' => basename($runDirectory),
+                'started_at' => gmdate('Y-m-d\TH:i:s\Z'),
+                'finished_at' => null,
+                'duration_ms' => null,
+                'outcome_reason_code' => null,
+                'tool' => ['name' => 'psalm'],
+                'configuration' => self::configuration($options),
+            ];
+            $recorder->event('run.started', [
+                'run_id' => $run['id'],
+                'configuration' => $run['configuration'],
+            ]);
+
             $runWindow = $options->runMinutes === null
                 ? null
                 : RunWindow::fromMinutes($options->runMinutes, $options->runDrainMinutes);
-            $processRunner = new ProcessRunner($runWindow);
+            $processRunner = new ProcessRunner($runWindow, $recorder);
             $repositoryManager = new RepositoryManager($processRunner);
             $scanner = new Scanner($processRunner, $psalm, $options->scanTimeout);
             $verifier = new Verifier(
@@ -108,58 +131,31 @@ final class Online
             );
             $fixer = new Fixer();
             $targets = $repositoryManager->targets($options);
-            $findings = [];
-            $repositoryErrors = [];
-            $attemptedTargets = [];
-            $deadlineReached = false;
+            $state = self::runRepositories(
+                $targets,
+                $runDirectory,
+                $checkouts,
+                $artifacts,
+                $repositoryManager,
+                $scanner,
+                $verifier,
+                $fixer,
+                $processRunner,
+                $options,
+                $recorder,
+                $runWindow,
+                $run,
+            );
+            $findings = $state['findings'];
+            $repositoryErrors = $state['repository_errors'];
+            $repositoryRuns = $state['repository_runs'];
+            $diagnostics = $recorder->diagnostics();
+            $attemptedTargets = $state['attempted_targets'];
+            $deadlineReached = $state['deadline_reached'];
 
-            foreach ($targets as $target) {
-                if ($runWindow?->expired()) {
-                    $deadlineReached = true;
-                    self::progress($options, 'run deadline reached');
-                    break;
-                }
-                if ($runWindow?->admissionClosed()) {
-                    self::progress(
-                        $options,
-                        'run draining; no new repositories will be admitted for the final '
-                            . $options->runDrainMinutes . ' minutes',
-                    );
-                    break;
-                }
-                $attemptedTargets[] = $target;
-                self::progress($options, 'materializing ' . $target);
-                try {
-                    $checkout = $repositoryManager->materialize(
-                        $target,
-                        $checkouts,
-                        $options->outputDirectory,
-                    );
-                    $revision = $repositoryManager->revision($checkout);
-                    self::progress($options, 'scanning ' . $target);
-                    foreach ($scanner->scan($checkout) as $finding) {
-                        $findings[] = self::processFinding(
-                            $target,
-                            $checkout,
-                            $artifacts,
-                            $finding,
-                            $revision,
-                            $verifier,
-                            $fixer,
-                            $processRunner,
-                            $options,
-                        );
-                    }
-                } catch (RunDeadlineReached) {
-                    $deadlineReached = true;
-                    self::progress($options, 'run deadline reached while processing ' . $target);
-                    break;
-                } catch (Throwable $e) {
-                    $repositoryErrors[] = ['repository' => $target, 'error' => $e->getMessage()];
-                    self::progress($options, 'repository failed: ' . $target . ': ' . $e->getMessage());
-                }
-            }
-
+            $status = $deadlineReached || $runWindow?->expired() === true
+                ? 'deadline-reached'
+                : ($repositoryErrors === [] ? 'completed' : 'completed-with-errors');
             $document = self::document(
                 $runDirectory,
                 $attemptedTargets,
@@ -167,12 +163,16 @@ final class Online
                 $findings,
                 $repositoryErrors,
                 $runWindow,
+                $status,
+                $repositoryRuns,
+                $diagnostics,
+                $run,
             );
             if ($options->satoriSync && !$deadlineReached) {
                 self::progress($options, 'synchronizing verified findings to Satori');
                 try {
                     $document['satori'] = (new SatoriSynchronizer($processRunner))->synchronize(
-                        $document,
+                        PublicReport::sanitize(['findings' => $findings]),
                         $runDirectory,
                         $options,
                     );
@@ -188,20 +188,339 @@ final class Online
                 $document['run_window'] = $runWindow->metadata();
                 $document['run_window']['deadline_reached'] = $deadlineReached || $runWindow->expired();
             }
-            $json = json_encode($document, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR) . PHP_EOL;
-            if (file_put_contents($runDirectory . DIRECTORY_SEPARATOR . 'run.json', $json) === false) {
-                throw new RuntimeException('Could not write the durable run report');
-            }
+            $status = $deadlineReached || $runWindow?->expired() === true
+                ? 'deadline-reached'
+                : ($repositoryErrors === [] ? 'completed' : 'completed-with-errors');
+            $document['status'] = $status;
+            $run['finished_at'] = gmdate('Y-m-d\TH:i:s\Z');
+            $run['duration_ms'] = $recorder->elapsedMilliseconds();
+            $run['outcome_reason_code'] = match ($status) {
+                'deadline-reached' => 'run/deadline-reached',
+                'completed-with-errors' => 'run/repository-errors',
+                default => null,
+            };
+            $document['run'] = $run;
+            $document['outcome_reason_code'] = $run['outcome_reason_code'];
+            $recorder->event('run.finished', [
+                'outcome' => $status,
+                'reason_code' => $run['outcome_reason_code'],
+                'duration_ms' => $run['duration_ms'],
+            ]);
+            $publicDocument = PublicReport::sanitize($document);
+            $recorder->writePublicReport($publicDocument);
+            $recorder->finish($document);
+            $json = json_encode(
+                $publicDocument,
+                JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR,
+            )
+                . PHP_EOL;
             echo $json;
 
-            return 0;
+            return $status === 'completed' ? 0 : 1;
         } catch (InvalidArgumentException $e) {
             fwrite(STDERR, $e->getMessage() . PHP_EOL . self::help());
             return 2;
         } catch (Throwable $e) {
+            if ($recorder !== null) {
+                try {
+                    $recorder->fail($e, 'run/failed');
+                } catch (Throwable) {
+                }
+            }
             fwrite(STDERR, 'psalm online failed: ' . $e->getMessage() . PHP_EOL);
             return 1;
         }
+    }
+
+    /**
+     * @param list<string> $targets
+     * @param array<string, mixed> $run
+     * @return array{
+     *     attempted_targets: list<string>,
+     *     findings: list<array<string, mixed>>,
+     *     repository_errors: list<array<string, mixed>>,
+     *     repository_runs: list<array<string, mixed>>,
+     *     deadline_reached: bool
+     * }
+     */
+    private static function runRepositories(
+        array $targets,
+        string $runDirectory,
+        string $checkouts,
+        string $artifacts,
+        RepositoryManager $repositoryManager,
+        Scanner $scanner,
+        Verifier $verifier,
+        Fixer $fixer,
+        ProcessRunner $processRunner,
+        Options $options,
+        RunRecorder $recorder,
+        ?RunWindow $runWindow,
+        array $run,
+    ): array {
+        /** @var list<array<string, mixed>> $findings */
+        $findings = [];
+        /** @var list<array<string, mixed>> $repositoryErrors */
+        $repositoryErrors = [];
+        /** @var list<array<string, mixed>> $repositoryRuns */
+        $repositoryRuns = [];
+        $attemptedTargets = [];
+        $deadlineReached = false;
+
+        $recorder->event('discovery.finished', ['target_count' => count($targets)]);
+        self::checkpoint(
+            $recorder,
+            $runDirectory,
+            $attemptedTargets,
+            $targets,
+            $findings,
+            $repositoryErrors,
+            $repositoryRuns,
+            $recorder->diagnostics(),
+            $runWindow,
+            $run,
+        );
+
+        foreach ($targets as $target) {
+            if ($runWindow?->expired()) {
+                $deadlineReached = true;
+                $recorder->event('run.deadline_reached', ['reason_code' => 'run/deadline-reached']);
+                self::progress($options, 'run deadline reached');
+                break;
+            }
+            if ($runWindow?->admissionClosed()) {
+                $recorder->event('run.draining', ['remaining_seconds' => $runWindow->remainingSeconds()]);
+                self::progress(
+                    $options,
+                    'run draining; no new repositories will be admitted for the final '
+                        . $options->runDrainMinutes . ' minutes',
+                );
+                break;
+            }
+
+            $attemptedTargets[] = $target;
+            $result = self::runRepository(
+                $target,
+                $checkouts,
+                $artifacts,
+                $repositoryManager,
+                $scanner,
+                $verifier,
+                $fixer,
+                $processRunner,
+                $options,
+                $recorder,
+            );
+            $repositoryRuns[] = $result['repository_run'];
+            $findings = [...$findings, ...$result['findings']];
+            $repositoryErrors = [...$repositoryErrors, ...$result['repository_errors']];
+            $deadlineReached = $result['deadline_reached'];
+            self::checkpoint(
+                $recorder,
+                $runDirectory,
+                $attemptedTargets,
+                array_slice($targets, count($attemptedTargets)),
+                $findings,
+                $repositoryErrors,
+                $repositoryRuns,
+                $recorder->diagnostics(),
+                $runWindow,
+                $run,
+            );
+            if ($deadlineReached) {
+                break;
+            }
+        }
+
+        return [
+            'attempted_targets' => $attemptedTargets,
+            'findings' => $findings,
+            'repository_errors' => $repositoryErrors,
+            'repository_runs' => $repositoryRuns,
+            'deadline_reached' => $deadlineReached,
+        ];
+    }
+
+    /**
+     * @return array{
+     *     repository_run: array<string, mixed>,
+     *     findings: list<array<string, mixed>>,
+     *     repository_errors: list<array<string, mixed>>,
+     *     deadline_reached: bool
+     * }
+     */
+    private static function runRepository(
+        string $target,
+        string $checkouts,
+        string $artifacts,
+        RepositoryManager $repositoryManager,
+        Scanner $scanner,
+        Verifier $verifier,
+        Fixer $fixer,
+        ProcessRunner $processRunner,
+        Options $options,
+        RunRecorder $recorder,
+    ): array {
+        $repositoryStarted = microtime(true);
+        $localTarget = RepositoryManager::isLocalTarget($target);
+        /** @var array<string, mixed> $repositoryRun */
+        $repositoryRun = [
+            'target' => $target,
+            'revision' => null,
+            'status' => 'running',
+            'duration_ms' => null,
+            'declared_compose_allowed' => $localTarget,
+            'phases' => [],
+            'diagnostic_ids' => [],
+        ];
+        /** @var list<array<string, mixed>> $findings */
+        $findings = [];
+        /** @var list<array<string, mixed>> $repositoryErrors */
+        $repositoryErrors = [];
+        /** @var array<string, array<string, int|string>> $phases */
+        $phases = [];
+        /** @var list<string> $diagnosticIds */
+        $diagnosticIds = [];
+        $phase = 'materialize';
+        $phaseStarted = microtime(true);
+
+        $recorder->event('repository.admitted', [
+            'repository' => $target,
+            'declared_compose_allowed' => $localTarget,
+        ]);
+        self::progress($options, 'materializing ' . $target);
+        try {
+            $recorder->event('repository.materialize.started', ['repository' => $target]);
+            $checkout = $repositoryManager->materialize($target, $checkouts, $options->outputDirectory);
+            $revision = $repositoryManager->revision($checkout);
+            $repositoryRun['revision'] = $revision;
+            $phases['materialize'] = self::successfulPhase($phaseStarted);
+            $repositoryRun['phases'] = $phases;
+            $recorder->event('repository.materialize.finished', [
+                'repository' => $target,
+                'outcome' => 'success',
+                'duration_ms' => self::elapsedMilliseconds($phaseStarted),
+                'revision' => $revision,
+            ]);
+            $recorder->progress(['repository' => $target, 'phase' => 'materialize', 'outcome' => 'success']);
+
+            self::progress($options, 'scanning ' . $target);
+            $phase = 'scan';
+            $phaseStarted = microtime(true);
+            $recorder->event('repository.scan.started', ['repository' => $target]);
+            $scannedFindings = $scanner->scan($checkout);
+            $phases['scan'] = self::successfulPhase($phaseStarted);
+            $repositoryRun['phases'] = $phases;
+            $recorder->event('repository.scan.finished', [
+                'repository' => $target,
+                'outcome' => 'success',
+                'duration_ms' => self::elapsedMilliseconds($phaseStarted),
+                'finding_count' => count($scannedFindings),
+            ]);
+            $recorder->progress([
+                'repository' => $target,
+                'phase' => 'scan',
+                'outcome' => 'success',
+                'finding_count' => count($scannedFindings),
+            ]);
+
+            $phase = 'verify';
+            $phaseStarted = microtime(true);
+            foreach ($scannedFindings as $finding) {
+                $fingerprint = is_string($finding['fingerprint'] ?? null) ? $finding['fingerprint'] : null;
+                $recorder->event('finding.started', [
+                    'repository' => $target,
+                    'finding' => $fingerprint,
+                    'family' => $finding['family'] ?? null,
+                ]);
+                $findings[] = self::processFinding(
+                    $target,
+                    $checkout,
+                    $artifacts,
+                    $finding,
+                    $revision,
+                    $verifier,
+                    $fixer,
+                    $processRunner,
+                    $options,
+                    $recorder,
+                    $localTarget,
+                );
+                $recorder->event('finding.persisted', [
+                    'repository' => $target,
+                    'finding' => $fingerprint,
+                ]);
+                $recorder->progress([
+                    'repository' => $target,
+                    'phase' => 'verify',
+                    'finding' => $fingerprint,
+                    'findings_persisted' => count($findings),
+                ]);
+            }
+            $phases['verify'] = self::successfulPhase($phaseStarted);
+            $repositoryRun['phases'] = $phases;
+            $repositoryRun['status'] = 'completed';
+            $repositoryRun['duration_ms'] = self::elapsedMilliseconds($repositoryStarted);
+            $recorder->event('repository.completed', [
+                'repository' => $target,
+                'outcome' => 'success',
+                'duration_ms' => self::elapsedMilliseconds($repositoryStarted),
+                'finding_count' => count($scannedFindings),
+            ]);
+        } catch (RunDeadlineReached) {
+            $phases[$phase] = [
+                'outcome' => 'deadline-reached',
+                'duration_ms' => self::elapsedMilliseconds($phaseStarted),
+            ];
+            $repositoryRun['phases'] = $phases;
+            $repositoryRun['status'] = 'deadline-reached';
+            $repositoryRun['duration_ms'] = self::elapsedMilliseconds($repositoryStarted);
+            $recorder->event('repository.deadline_reached', [
+                'repository' => $target,
+                'reason_code' => 'run/deadline-reached',
+                'duration_ms' => self::elapsedMilliseconds($repositoryStarted),
+            ]);
+            self::progress($options, 'run deadline reached while processing ' . $target);
+            return [
+                'repository_run' => $repositoryRun,
+                'findings' => $findings,
+                'repository_errors' => [],
+                'deadline_reached' => true,
+            ];
+        } catch (Throwable $e) {
+            $diagnostic = $recorder->diagnostic($e, 'repository/failed');
+            $phases[$phase] = [
+                'outcome' => 'failed',
+                'duration_ms' => self::elapsedMilliseconds($phaseStarted),
+                'reason_code' => 'repository/failed',
+            ];
+            $repositoryRun['phases'] = $phases;
+            $repositoryRun['status'] = 'failed';
+            $repositoryRun['duration_ms'] = self::elapsedMilliseconds($repositoryStarted);
+            $diagnosticIds[] = $diagnostic['id'];
+            $repositoryRun['diagnostic_ids'] = $diagnosticIds;
+            $repositoryErrors[] = [
+                'repository' => $target,
+                'error' => $e->getMessage(),
+                'reason_code' => 'repository/failed',
+                'diagnostic_id' => $diagnostic['id'],
+            ];
+            $recorder->event('repository.failed', [
+                'repository' => $target,
+                'outcome' => 'failed',
+                'reason_code' => 'repository/failed',
+                'diagnostic_id' => $diagnostic['id'],
+                'duration_ms' => self::elapsedMilliseconds($repositoryStarted),
+            ]);
+            self::progress($options, 'repository failed: ' . $target . ': ' . $e->getMessage());
+        }
+
+        return [
+            'repository_run' => $repositoryRun,
+            'findings' => $findings,
+            'repository_errors' => $repositoryErrors,
+            'deadline_reached' => false,
+        ];
     }
 
     /**
@@ -218,6 +537,8 @@ final class Online
         Fixer $fixer,
         ProcessRunner $processRunner,
         Options $options,
+        RunRecorder $recorder,
+        bool $allowDeclaredCompose,
     ): array {
         $finding['repository'] = $repository;
         if ($revision !== null) {
@@ -236,10 +557,12 @@ final class Online
                 throw new RuntimeException('Could not read finding source file');
             }
 
-            if (($finding['verification_supported'] ?? true) !== true) {
-                $reason = is_string($finding['verification_limit_reason'] ?? null)
+            if ($options->staticOnly || ($finding['verification_supported'] ?? true) !== true) {
+                $reason = $options->staticOnly
+                    ? 'runtime-verification-disabled'
+                    : (is_string($finding['verification_limit_reason'] ?? null)
                     ? $finding['verification_limit_reason']
-                    : 'verification-not-supported';
+                    : 'verification-not-supported');
                 $finding['verification'] = [
                     'exploited' => false,
                     'causal_effect_observed' => false,
@@ -257,7 +580,23 @@ final class Online
 
             $family = is_string($finding['family'] ?? null) ? $finding['family'] : 'finding';
             self::progress($options, 'verifying ' . $repository . ' ' . $family);
-            $originalProof = $verifier->verify($finding, $checkout, $findingArtifacts . '/original');
+            $verificationStarted = microtime(true);
+            $recorder->event('finding.original_verification.started', [
+                'repository' => $repository,
+                'finding' => $fingerprint,
+            ]);
+            $originalProof = $verifier->verify(
+                $finding,
+                $checkout,
+                $findingArtifacts . '/original',
+                $allowDeclaredCompose,
+            );
+            $recorder->event('finding.original_verification.finished', [
+                'repository' => $repository,
+                'finding' => $fingerprint,
+                'outcome' => $originalProof['exploited'] === true ? 'exploited' : 'not-reproduced',
+                'duration_ms' => self::elapsedMilliseconds($verificationStarted),
+            ]);
             $finding['verification'] = $originalProof;
             $finding['fix'] = [
                 'available' => false,
@@ -305,13 +644,23 @@ final class Online
             ) {
                 $verificationFinding['input']['control_url'] = $candidate['control_url'];
             }
-            $fixedProof = $verifier->verify($verificationFinding, $checkout, $findingArtifacts . '/fixed');
+            $fixedProof = $verifier->verify(
+                $verificationFinding,
+                $checkout,
+                $findingArtifacts . '/fixed',
+                $allowDeclaredCompose,
+            );
             if (file_put_contents($file, $original) === false) {
                 throw new RuntimeException('Could not restore vulnerable source for the proof sandwich');
             }
             // Reproduce the exact original finding after restoring the source. Candidate-specific
             // controls are useful for proving the patch, but must not change the baseline evidence.
-            $restoredProof = $verifier->verify($finding, $checkout, $findingArtifacts . '/restored');
+            $restoredProof = $verifier->verify(
+                $finding,
+                $checkout,
+                $findingArtifacts . '/restored',
+                $allowDeclaredCompose,
+            );
             $proven = $fixedProof['exploited'] === false
                 && $fixedProof['causal_effect_observed'] === false
                 && $fixedProof['benign_control_passed'] === true
@@ -353,6 +702,8 @@ final class Online
             }
             throw $e;
         } catch (Throwable $e) {
+            $diagnostic = $recorder->diagnostic($e, 'verify/failed');
+            $finding['diagnostic_id'] = $diagnostic['id'];
             if (str_starts_with($e->getMessage(), 'operational-failure:')) {
                 $finding['verification'] = [
                     'exploited' => false,
@@ -361,6 +712,7 @@ final class Online
                     'supported' => true,
                     'operational_failure' => true,
                     'reason' => $e->getMessage(),
+                    'reason_code' => 'verify/operational-failure',
                 ];
                 $finding['fix'] = [
                     'available' => false,
@@ -399,7 +751,10 @@ final class Online
      */
     private static function persistFinding(string $directory, array $finding): array
     {
-        $json = json_encode($finding, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR) . PHP_EOL;
+        $json = json_encode(
+            $finding,
+            JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR,
+        ) . PHP_EOL;
         file_put_contents($directory . DIRECTORY_SEPARATOR . 'finding.json', $json);
         return $finding;
     }
@@ -416,7 +771,10 @@ final class Online
      * @param list<string> $targets
      * @param list<string> $notAdmittedTargets
      * @param list<array<string, mixed>> $findings
-     * @param list<array{repository: string, error: string}> $repositoryErrors
+     * @param list<array<string, mixed>> $repositoryErrors
+     * @param list<array<string, mixed>> $repositoryRuns
+     * @param list<array<string, mixed>> $diagnostics
+     * @param array<string, mixed> $run
      * @return array<string, mixed>
      */
     private static function document(
@@ -426,6 +784,10 @@ final class Online
         array $findings,
         array $repositoryErrors,
         ?RunWindow $runWindow,
+        string $status,
+        array $repositoryRuns,
+        array $diagnostics,
+        array $run,
     ): array {
         $families = array_count_values(array_map(
             static fn(array $finding): string => (string) ($finding['family'] ?? 'unknown'),
@@ -446,10 +808,12 @@ final class Online
 
         $document = [
             'schema' => 'psalm-online/v1',
-            'status' => $repositoryErrors === [] ? 'completed' : 'completed-with-errors',
+            'status' => $status,
             'artifacts' => $runDirectory,
+            'run' => $run,
             'repositories' => $targets,
             'not_admitted_repositories' => $notAdmittedTargets,
+            'repository_runs' => $repositoryRuns,
             'summary' => [
                 'repositories' => count($targets),
                 'not_admitted_repositories' => count($notAdmittedTargets),
@@ -461,6 +825,17 @@ final class Online
             ],
             'repository_errors' => $repositoryErrors,
             'findings' => $findings,
+            'diagnostics' => $diagnostics,
+            'stats' => [
+                'repositories_completed' => count(array_filter(
+                    $repositoryRuns,
+                    static fn(array $repository): bool => ($repository['status'] ?? null) === 'completed',
+                )),
+                'repositories_failed' => count(array_filter(
+                    $repositoryRuns,
+                    static fn(array $repository): bool => ($repository['status'] ?? null) === 'failed',
+                )),
+            ],
         ];
         if ($runWindow !== null) {
             $document['run_window'] = $runWindow->metadata();
@@ -469,10 +844,77 @@ final class Online
         return $document;
     }
 
+    /**
+     * @param list<string> $targets
+     * @param list<string> $notAdmittedTargets
+     * @param list<array<string, mixed>> $findings
+     * @param list<array<string, mixed>> $repositoryErrors
+     * @param list<array<string, mixed>> $repositoryRuns
+     * @param list<array<string, mixed>> $diagnostics
+     * @param array<string, mixed> $run
+     */
+    private static function checkpoint(
+        RunRecorder $recorder,
+        string $runDirectory,
+        array $targets,
+        array $notAdmittedTargets,
+        array $findings,
+        array $repositoryErrors,
+        array $repositoryRuns,
+        array $diagnostics,
+        ?RunWindow $runWindow,
+        array $run,
+    ): void {
+        $run['duration_ms'] = $recorder->elapsedMilliseconds();
+        $recorder->checkpoint(self::document(
+            $runDirectory,
+            $targets,
+            $notAdmittedTargets,
+            $findings,
+            $repositoryErrors,
+            $runWindow,
+            'running',
+            $repositoryRuns,
+            $diagnostics,
+            $run,
+        ));
+    }
+
+    /** @return array{outcome: 'success', duration_ms: int} */
+    private static function successfulPhase(float $started): array
+    {
+        return ['outcome' => 'success', 'duration_ms' => self::elapsedMilliseconds($started)];
+    }
+
+    private static function elapsedMilliseconds(float $started): int
+    {
+        return (int) ((microtime(true) - $started) * 1_000.0);
+    }
+
+    /**
+     * @return array<string, int|string|bool|null>
+     * @psalm-capabilities read-props
+     */
+    private static function configuration(Options $options): array
+    {
+        return [
+            'since' => $options->since,
+            'limit' => $options->limit,
+            'scan_timeout_seconds' => $options->scanTimeout,
+            'build_timeout_seconds' => $options->buildTimeout,
+            'verify_timeout_seconds' => $options->verifyTimeout,
+            'run_minutes' => $options->runMinutes,
+            'run_drain_minutes' => $options->runDrainMinutes,
+            'static_only' => $options->staticOnly,
+            'fix' => $options->fix,
+            'satori_sync' => $options->satoriSync,
+        ];
+    }
+
     private static function progress(Options $options, string $message): void
     {
         if ($options->progress) {
-            fwrite(STDERR, '[psalm online] ' . $message . PHP_EOL);
+            fwrite(STDERR, '[psalm online][' . gmdate('Y-m-d\TH:i:s\Z') . '] ' . $message . PHP_EOL);
         }
     }
 
@@ -514,6 +956,7 @@ Options:
   --verify-timeout=SECONDS Timeout for each runtime action (default: 30)
   --run-minutes=MINUTES    Bound the complete run to this many minutes
   --run-drain-minutes=MIN  Stop admitting repositories this long before the deadline (default: 15)
+  --static-only            Emit the v1 security report without executing repository code
   --no-fix                 Verify findings without synthesizing fixes
   --satori-sync            Create private Satori issues for verified exploits
   --satori-cli=COMMAND     Satori CLI executable (default: satori-v2)

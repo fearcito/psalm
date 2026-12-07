@@ -13,6 +13,7 @@ use RecursiveIteratorIterator;
 use RuntimeException;
 use SplFileInfo;
 use Throwable;
+use stdClass;
 
 use function array_filter;
 use function array_key_first;
@@ -26,17 +27,14 @@ use function dirname;
 use function file_get_contents;
 use function file_put_contents;
 use function get_object_vars;
-use function hash;
 use function implode;
 use function in_array;
 use function is_array;
-use function is_dir;
 use function is_file;
 use function is_int;
 use function is_string;
 use function json_decode;
 use function json_encode;
-use function max;
 use function microtime;
 use function preg_match;
 use function preg_split;
@@ -88,6 +86,7 @@ final class StackLauncher
         string $proofDirectory,
         string $callbackRouter,
         array $finding,
+        bool $allowDeclaredCompose,
     ): RunningStack {
         $this->requireDocker();
         $suffix = strtolower(bin2hex(random_bytes(6)));
@@ -105,9 +104,14 @@ final class StackLauncher
                 ...$cleanup,
             ];
 
-            $compose = self::composeManifest($root);
+            $declaredCompose = self::composeManifest($root);
+            $compose = $allowDeclaredCompose ? $declaredCompose : null;
             $dockerfile = $compose === null ? self::dockerfile($root, $finding) : null;
-            $fallback = [];
+            $fallback = !$allowDeclaredCompose && $declaredCompose !== null
+                ? [
+                    'declared_compose_policy' => 'disabled-for-untrusted-repository',
+                ]
+                : [];
             if ($compose !== null || $dockerfile !== null) {
                 $base = $cleanup;
                 try {
@@ -128,6 +132,7 @@ final class StackLauncher
                             $network,
                             $suffix,
                             $cleanup,
+                            $fallback,
                         );
                 } catch (StackBuildFailed $e) {
                     // The commands the declared strategy added come first in $cleanup.
@@ -144,6 +149,7 @@ final class StackLauncher
                     }
                     $cleanup = $base;
                     $fallback = [
+                        ...$fallback,
                         'declared_strategy' => $compose !== null ? 'compose' : 'dockerfile',
                         'declared_build_failure' => self::failureSummary($e->getMessage()),
                     ];
@@ -161,6 +167,14 @@ final class StackLauncher
                     $fallback,
                 );
             } catch (RuntimeException $e) {
+                if (isset($fallback['declared_compose_policy'])) {
+                    throw new RuntimeException(
+                        'operational-failure: the repository Compose stack was disabled for an untrusted repository '
+                        . 'and the generated PHP stack failed: ' . $e->getMessage(),
+                        0,
+                        $e,
+                    );
+                }
                 if (!isset($fallback['declared_strategy'], $fallback['declared_build_failure'])) {
                     throw $e;
                 }
@@ -248,9 +262,9 @@ final class StackLauncher
         }
         if (!is_array($decoded)
             || !is_array($decoded['services'] ?? null)
-            || !$resolvedModel instanceof \stdClass
+            || !$resolvedModel instanceof stdClass
             || !isset($resolvedModel->services)
-            || !$resolvedModel->services instanceof \stdClass
+            || !$resolvedModel->services instanceof stdClass
         ) {
             throw new RuntimeException('operational-failure: Compose has no services');
         }
@@ -269,7 +283,7 @@ final class StackLauncher
 
         $serviceModels = get_object_vars($resolvedModel->services);
         $definitionModel = $serviceModels[$service] ?? null;
-        if (!$definitionModel instanceof \stdClass) {
+        if (!$definitionModel instanceof stdClass) {
             throw new RuntimeException('operational-failure: Selected Compose service has no resolved model');
         }
         $definitionModel->ports = [(object) [
@@ -287,15 +301,15 @@ final class StackLauncher
             'read_only' => false,
         ];
         $definitionModel->volumes = $volumes;
-        $networks = isset($definitionModel->networks) && $definitionModel->networks instanceof \stdClass
+        $networks = isset($definitionModel->networks) && $definitionModel->networks instanceof stdClass
             ? $definitionModel->networks
-            : new \stdClass();
-        $networks->psalm_online_controller = new \stdClass();
+            : new stdClass();
+        $networks->psalm_online_controller = new stdClass();
         $definitionModel->networks = $networks;
         $resolvedModel->services->{$service} = $definitionModel;
-        $allNetworks = isset($resolvedModel->networks) && $resolvedModel->networks instanceof \stdClass
+        $allNetworks = isset($resolvedModel->networks) && $resolvedModel->networks instanceof stdClass
             ? $resolvedModel->networks
-            : new \stdClass();
+            : new stdClass();
         $allNetworks->psalm_online_controller = (object) ['external' => true, 'name' => $network];
         $resolvedModel->networks = $allNetworks;
         $resolved = $proofDirectory . DIRECTORY_SEPARATOR . 'compose-' . $suffix . '.json';
@@ -322,7 +336,10 @@ final class StackLauncher
         );
     }
 
-    /** @param list<non-empty-list<string>> $cleanup */
+    /**
+     * @param list<non-empty-list<string>> $cleanup
+     * @param array<string, string> $fallback
+     */
     private function launchDockerfile(
         string $root,
         string $proofDirectory,
@@ -330,6 +347,7 @@ final class StackLauncher
         string $network,
         string $suffix,
         array &$cleanup,
+        array $fallback,
     ): RunningStack {
         $context = dirname($dockerfile);
         $image = 'psalm-online-project:' . $suffix;
@@ -352,7 +370,7 @@ final class StackLauncher
             $this->processRunner,
             $published,
             '',
-            ['strategy' => 'dockerfile', 'container_port' => $port],
+            ['strategy' => 'dockerfile', 'container_port' => $port, ...$fallback],
             $cleanup,
             $this->launchTimeout,
         );
