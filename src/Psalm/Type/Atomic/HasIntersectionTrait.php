@@ -24,7 +24,7 @@ use function implode;
 trait HasIntersectionTrait
 {
     /**
-     * @var array<string, TNamedObject|TTemplateParam|TIterable|TObjectWithProperties|TCallableObject|TObject>
+     * @var array<string, TNamedObject|TTemplateParam|TIterable|TObjectWithProperties|TCallableObject>
      */
     public array $extra_types = [];
 
@@ -54,7 +54,7 @@ trait HasIntersectionTrait
      * The intersected types are compared in order, like the ids that Union::equals() compares when they are cached,
      * and by key like the atomic types of a union
      *
-     * @param array<string, TNamedObject|TTemplateParam|TIterable|TObjectWithProperties|TCallableObject|TObject> $other_types
+     * @param array<string, TNamedObject|TTemplateParam|TIterable|TObjectWithProperties|TCallableObject> $other_types
      * @psalm-mutation-free
      */
     protected function intersectionTypesEqual(array $other_types, bool $ensure_source_equality): bool
@@ -109,7 +109,7 @@ trait HasIntersectionTrait
     }
 
     /**
-     * @param TNamedObject|TTemplateParam|TIterable|TObjectWithProperties|TCallableObject|TObject $type
+     * @param TNamedObject|TTemplateParam|TIterable|TObjectWithProperties|TCallableObject $type
      * @return static
      */
     public function addIntersectionType(Atomic $type): self
@@ -121,7 +121,7 @@ trait HasIntersectionTrait
     }
 
     /**
-     * @param array<string, TNamedObject|TTemplateParam|TIterable|TObjectWithProperties|TCallableObject|TObject> $types
+     * @param array<string, TNamedObject|TTemplateParam|TIterable|TObjectWithProperties|TCallableObject> $types
      * @return static
      */
     public function setIntersectionTypes(array $types): self
@@ -135,7 +135,7 @@ trait HasIntersectionTrait
     }
 
     /**
-     * @return array<string, TNamedObject|TTemplateParam|TIterable|TObjectWithProperties|TCallableObject|TObject>
+     * @return array<string, TNamedObject|TTemplateParam|TIterable|TObjectWithProperties|TCallableObject>
      */
     public function getIntersectionTypes(): array
     {
@@ -143,7 +143,7 @@ trait HasIntersectionTrait
     }
 
     /**
-     * @return array<string, TNamedObject|TTemplateParam|TIterable|TObjectWithProperties|TCallableObject|TObject>|null
+     * @return array<string, TNamedObject|TTemplateParam|TIterable|TObjectWithProperties|TCallableObject>|null
      */
     protected function replaceIntersectionTemplateTypesWithArgTypes(
         TemplateResult $template_result,
@@ -181,7 +181,7 @@ trait HasIntersectionTrait
     }
 
     /**
-     * @return array<string, TNamedObject|TTemplateParam|TIterable|TObjectWithProperties|TCallableObject|TObject>|null
+     * @return array<string, TNamedObject|TTemplateParam|TIterable|TObjectWithProperties|TCallableObject>|null
      */
     protected function replaceIntersectionTemplateTypesWithStandins(
         TemplateResult $template_result,

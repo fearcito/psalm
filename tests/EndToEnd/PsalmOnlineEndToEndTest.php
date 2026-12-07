@@ -6,6 +6,7 @@ namespace Psalm\Tests\EndToEnd;
 
 use InvalidArgumentException;
 use PHPUnit\Framework\TestCase;
+use Psalm\Internal\Online\EvolutionStore;
 use Psalm\Internal\Online\Options;
 use Psalm\Internal\Online\ProcessRunner;
 use Psalm\Internal\Online\PublicReport;
@@ -17,6 +18,7 @@ use Psalm\Internal\Online\RunWindow;
 use Psalm\Internal\Online\SatoriSynchronizer;
 use Psalm\Internal\Online\Scanner;
 use Psalm\Internal\Online\SonnetPlanner;
+use Psalm\Internal\Online\StackLauncher;
 use RuntimeException;
 use Symfony\Component\Filesystem\Filesystem;
 
@@ -111,6 +113,8 @@ final class PsalmOnlineEndToEndTest extends TestCase
             '--run-minutes=60',
             '--run-drain-minutes',
             '45',
+            '--discovery-slices=7',
+            '--limit=7',
         ]);
         self::assertSame(60, $options->runMinutes);
         self::assertSame(45, $options->runDrainMinutes);
@@ -120,6 +124,7 @@ final class PsalmOnlineEndToEndTest extends TestCase
         self::assertSame(12, $options->parallelDocker);
         self::assertSame(24, $options->maxCheckouts);
         self::assertFalse($options->sonnetExplicitTargets);
+        self::assertSame(7, $options->discoverySlices);
 
         $this->expectException(InvalidArgumentException::class);
         Options::parse(['psalm', 'online', '--run-minutes=45', '--run-drain-minutes=45']);
@@ -147,6 +152,126 @@ final class PsalmOnlineEndToEndTest extends TestCase
             '--repo=acme/app',
         ]);
         self::assertSame(['acme/app'], (new RepositoryManager(new ProcessRunner()))->targets($options));
+    }
+
+    public function testOnlineDiscoveryQueriesEveryTimeSlice(): void
+    {
+        $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnlineDiscovery-' . bin2hex(random_bytes(8));
+        $filesystem = new Filesystem();
+        $filesystem->mkdir($workspace);
+        $github = $workspace . '/gh';
+        $calls = $workspace . '/calls';
+        $script = <<<'SH'
+#!/bin/sh
+printf '%s\n' "$*" >> '__CALLS__'
+printf '%s\n' '{"items":[{"full_name":"acme/app"}]}'
+SH;
+        file_put_contents($github, str_replace('__CALLS__', $calls, $script));
+        chmod($github, 0700);
+
+        try {
+            $options = Options::parse([
+                'psalm',
+                'online',
+                '--since=7d',
+                '--discovery-slices=3',
+                '--limit=3',
+            ]);
+            $targets = (new RepositoryManager(
+                new ProcessRunner(),
+                github: $github,
+                searchInterval: 0.0,
+            ))->targets($options);
+
+            self::assertSame(['acme/app'], $targets);
+            $queries = file($calls, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+            self::assertIsArray($queries);
+            self::assertCount(3, $queries);
+            self::assertCount(3, array_unique($queries));
+        } finally {
+            $filesystem->remove($workspace);
+        }
+    }
+
+    public function testOnlineEvolutionPromotesOnlyRuntimeProvenRecipesAcrossRuns(): void
+    {
+        $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnlineEvolution-' . bin2hex(random_bytes(8));
+        $filesystem = new Filesystem();
+        $filesystem->mkdir($workspace);
+
+        try {
+            $recorder = new RunRecorder($workspace . '/run');
+            $store = new EvolutionStore($workspace . '/output', $recorder);
+            $store->observe([
+                'issue_type' => 'TaintedInclude',
+                'family' => 'local-file-inclusion',
+                'input' => ['method' => 'GET', 'superglobal' => 'GET'],
+                'verification' => ['exploited' => false],
+                'fix' => ['proven' => false],
+            ]);
+            $store->observe([
+                'fingerprint' => 'proven',
+                'issue_type' => 'TaintedShell',
+                'family' => 'os-command-execution',
+                'input' => ['method' => 'POST', 'superglobal' => 'POST'],
+                'verification' => ['exploited' => true, 'attack_attempts' => 2],
+                'fix' => ['proven' => true, 'operator' => 'escapeshellarg'],
+            ]);
+
+            $reloaded = new EvolutionStore($workspace . '/output', $recorder);
+            $ranked = $reloaded->prioritize([
+                [
+                    'fingerprint' => 'unseen',
+                    'issue_type' => 'TaintedInclude',
+                    'family' => 'local-file-inclusion',
+                    'input' => ['method' => 'GET', 'superglobal' => 'GET'],
+                ],
+                [
+                    'fingerprint' => 'learned',
+                    'issue_type' => 'TaintedShell',
+                    'family' => 'os-command-execution',
+                    'input' => ['method' => 'POST', 'superglobal' => 'POST'],
+                ],
+            ]);
+
+            self::assertSame(['learned', 'unseen'], array_column($ranked, 'fingerprint'));
+            self::assertSame(11, $ranked[0]['evolution']['score'] ?? null);
+            self::assertArrayNotHasKey('evolution', $ranked[1]);
+            $state = json_decode(
+                (string) file_get_contents($workspace . '/output/state/evolution.json'),
+                true,
+                512,
+                JSON_THROW_ON_ERROR,
+            );
+            self::assertIsArray($state);
+            self::assertSame('psalm-online/evolution/v1', $state['schema'] ?? null);
+            if (!is_array($state['recipes'] ?? null)) {
+                self::fail('Evolution state must contain recipes');
+            }
+            self::assertCount(1, $state['recipes']);
+        } finally {
+            $filesystem->remove($workspace);
+        }
+    }
+
+    public function testOnlineSelectsAPhpRuntimeCompatibleWithComposer(): void
+    {
+        $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnlinePhpVersion-' . bin2hex(random_bytes(8));
+        $filesystem = new Filesystem();
+        $filesystem->mkdir($workspace);
+
+        try {
+            file_put_contents($workspace . '/composer.json', '{"require":{"php":">=8.4"}}');
+            self::assertSame('8.4', StackLauncher::selectPhpVersion($workspace));
+
+            file_put_contents($workspace . '/composer.json', '{"require":{"php":"^8.1 <8.4"}}');
+            self::assertSame('8.3', StackLauncher::selectPhpVersion($workspace));
+
+            file_put_contents($workspace . '/composer.json', '{"require":{"php":"^7.4"}}');
+            self::assertSame('7.4', StackLauncher::selectPhpVersion($workspace));
+        } finally {
+            $filesystem->remove($workspace);
+        }
     }
 
     public function testSonnetPlannerOnlyAppliesBoundedRequestHints(): void
@@ -1341,7 +1466,7 @@ PHP);
             $result['events'],
         );
         self::assertStringContainsString(
-            '"command":["docker","build","--no-cache","--tag","psalm-online-php-project:',
+            '"command":["docker","build","--tag","psalm-online-php-project:',
             $result['events'],
         );
         self::assertStringStartsWith('FROM psalm-online-php-runtime:', $result['dockerfile']);

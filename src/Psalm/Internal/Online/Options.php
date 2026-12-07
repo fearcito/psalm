@@ -26,6 +26,7 @@ final class Options
         public readonly array $repositories,
         public readonly ?string $repositoriesFile,
         public readonly string $since,
+        public readonly int $discoverySlices,
         public readonly int $limit,
         public readonly string $outputDirectory,
         public readonly int $scanTimeout,
@@ -95,6 +96,10 @@ final class Options
             throw new InvalidArgumentException('Unknown psalm online option: ' . $argument);
         }
 
+        if ($state->discoverySlices > $state->limit) {
+            throw new InvalidArgumentException('--limit must be at least --discovery-slices');
+        }
+
         $output = self::validatedOutput(
             $state->output,
             $state->runMinutes,
@@ -109,6 +114,7 @@ final class Options
             $state->repositories,
             $state->repositoriesFile,
             $state->since,
+            $state->discoverySlices,
             max(1, $state->limit),
             $output,
             $state->scanTimeout,
@@ -183,6 +189,9 @@ final class Options
                 return true;
             case '--since':
                 $state->since = self::value($name, $inline, $arguments);
+                return true;
+            case '--discovery-slices':
+                $state->discoverySlices = self::positiveInteger($name, self::value($name, $inline, $arguments));
                 return true;
             case '--limit':
                 $state->limit = self::positiveInteger($name, self::value($name, $inline, $arguments));
@@ -380,6 +389,7 @@ final class OnlineOptionsState
     public array $repositories = [];
     public ?string $repositoriesFile = null;
     public string $since = '24h';
+    public int $discoverySlices = 1;
     public int $limit = 20;
     public ?string $output = null;
     public int $scanTimeout = 300;

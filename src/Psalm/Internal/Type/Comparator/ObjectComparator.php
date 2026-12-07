@@ -30,8 +30,8 @@ use function substr;
 final class ObjectComparator
 {
     /**
-     * @param  TNamedObject|TTemplateParam|TIterable|TObject  $input_type_part
-     * @param  TNamedObject|TTemplateParam|TIterable|TObject  $container_type_part
+     * @param  TNamedObject|TTemplateParam|TIterable  $input_type_part
+     * @param  TNamedObject|TTemplateParam|TIterable  $container_type_part
      */
     public static function isShallowlyContainedBy(
         Codebase $codebase,
@@ -142,7 +142,7 @@ final class ObjectComparator
     }
 
     /**
-     * @param TNamedObject|TTemplateParam|TIterable|TObject  $type_part
+     * @param TNamedObject|TTemplateParam|TIterable  $type_part
      * @return array<string, TNamedObject|TTemplateParam|TIterable|TObjectWithProperties|TCallableObject|TObject>
      * @psalm-mutation-free
      */

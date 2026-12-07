@@ -10,6 +10,7 @@ use Closure;
 use InvalidArgumentException;
 use Psalm\Internal\CliUtils;
 use Psalm\Internal\Mcp\ProcessGroup;
+use Psalm\Internal\Online\EvolutionStore;
 use Psalm\Internal\Online\Fixer;
 use Psalm\Internal\Online\Options;
 use Psalm\Internal\Online\ProcessRunner;
@@ -136,13 +137,35 @@ final class Online
                 'configuration' => $run['configuration'],
             ]);
 
-            $repositoryManager = new RepositoryManager($processRunner);
+            $repositoryManager = new RepositoryManager(
+                $processRunner,
+                /**
+                 * @param array{
+                 *     slice: int,
+                 *     slices: int,
+                 *     start: string,
+                 *     end: string,
+                 *     quota: int,
+                 *     discovered: int
+                 * } $progress
+                 */
+                discoveryProgress: static function (array $progress) use ($options, $recorder): void {
+                    $recorder->event('discovery.slice', $progress);
+                    self::progress(
+                        $options,
+                        'discovering slice ' . $progress['slice'] . '/' . $progress['slices']
+                            . ' (' . $progress['start'] . ' to ' . $progress['end'] . '), '
+                            . $progress['discovered'] . ' unique repositories so far',
+                    );
+                },
+            );
             $scanner = new Scanner($processRunner, $psalm, $options->scanTimeout);
             $verifier = new Verifier(
                 new StackLauncher($processRunner, $options->buildTimeout, $options->verifyTimeout),
                 $options->verifyTimeout,
             );
             $fixer = new Fixer();
+            $evolution = new EvolutionStore($options->outputDirectory, $recorder);
             $targets = $repositoryManager->targets($options);
             $state = self::runRepositories(
                 $targets,
@@ -153,6 +176,7 @@ final class Online
                 $scanner,
                 $verifier,
                 $fixer,
+                $evolution,
                 $processRunner,
                 $options,
                 $recorder,
@@ -267,6 +291,7 @@ final class Online
         Scanner $scanner,
         Verifier $verifier,
         Fixer $fixer,
+        EvolutionStore $evolution,
         ProcessRunner $processRunner,
         Options $options,
         RunRecorder $recorder,
@@ -301,6 +326,11 @@ final class Online
         $drainingReported = false;
         $next = 0;
         $sonnetQueued = 0;
+        $completedRepositories = 0;
+        $completedFindings = 0;
+        $completedExploits = 0;
+        $completedFixes = 0;
+        $completedFailures = 0;
         $sonnetEnabled = $options->parallelSonnet > 0
             && ($options->sonnetExplicitTargets
                 || ($options->repositories === [] && $options->repositoriesFile === null));
@@ -366,6 +396,7 @@ final class Online
             $scanner,
             $verifier,
             $fixer,
+            $evolution,
             $processRunner,
             $options,
             $recorder,
@@ -406,6 +437,7 @@ final class Online
                 $scanner,
                 $verifier,
                 $fixer,
+                $evolution,
                 $processRunner,
                 $options,
                 $recorder,
@@ -442,6 +474,7 @@ final class Online
                         $scanner,
                         $verifier,
                         $fixer,
+                        $evolution,
                         $processRunner,
                         $options,
                         $recorder,
@@ -493,6 +526,36 @@ final class Online
                     $result = $future->await();
                     unset($active[$index], $activeStates[$index]);
                     $completed[$index] = $result;
+                    $completedRepositories++;
+                    $completedFindings += count($result['findings']);
+                    $completedFailures += count($result['repository_errors']);
+                    foreach ($result['findings'] as $finding) {
+                        $verification = is_array($finding['verification'] ?? null)
+                            ? $finding['verification']
+                            : [];
+                        $fix = is_array($finding['fix'] ?? null) ? $finding['fix'] : [];
+                        $completedExploits += ($verification['exploited'] ?? false) === true ? 1 : 0;
+                        $completedFixes += ($fix['proven'] ?? false) === true ? 1 : 0;
+                    }
+                    $summary = [
+                        'repositories_completed' => $completedRepositories,
+                        'repositories_total' => count($targets),
+                        'repositories_active' => count($active),
+                        'findings' => $completedFindings,
+                        'exploits' => $completedExploits,
+                        'proven_fixes' => $completedFixes,
+                        'failures' => $completedFailures,
+                    ];
+                    $recorder->event('run.progress_summary', $summary);
+                    self::progress(
+                        $options,
+                        'progress repositories=' . $completedRepositories . '/' . count($targets)
+                            . ' active=' . count($active)
+                            . ' findings=' . $completedFindings
+                            . ' exploits=' . $completedExploits
+                            . ' fixes=' . $completedFixes
+                            . ' failures=' . $completedFailures,
+                    );
                     $deadlineReached = $deadlineReached || $result['deadline_reached'];
                     $checkpoint();
                     break;
@@ -545,6 +608,7 @@ final class Online
         Scanner $scanner,
         Verifier $verifier,
         Fixer $fixer,
+        EvolutionStore $evolution,
         ProcessRunner $processRunner,
         Options $options,
         RunRecorder $recorder,
@@ -641,6 +705,7 @@ final class Online
                 $repositoryErrors,
                 $verifier,
                 $fixer,
+                $evolution,
                 $processRunner,
                 $options,
                 $recorder,
@@ -744,6 +809,7 @@ final class Online
         array $repositoryErrors,
         Verifier $verifier,
         Fixer $fixer,
+        EvolutionStore $evolution,
         ProcessRunner $processRunner,
         Options $options,
         RunRecorder $recorder,
@@ -759,6 +825,7 @@ final class Online
         $laneLock = null;
         $dockerLock = null;
         try {
+            $scannedFindings = $evolution->prioritize($scannedFindings);
             if (!$options->staticOnly && $scannedFindings !== []) {
                 $laneLock = $lane === 'sonnet' && $sonnetSlots !== null
                     ? $sonnetSlots->acquire()
@@ -780,7 +847,7 @@ final class Online
                     'family' => $finding['family'] ?? null,
                     'lane' => $lane,
                 ]);
-                $findings[] = self::processFinding(
+                $processed = self::processFinding(
                     $target,
                     $checkout,
                     $artifacts,
@@ -793,6 +860,8 @@ final class Online
                     $recorder,
                     $localTarget,
                 );
+                $evolution->observe($processed);
+                $findings[] = $processed;
                 $recorder->event('finding.persisted', [
                     'repository' => $target,
                     'finding' => $fingerprint,
@@ -1316,6 +1385,7 @@ Options:
   --repo=PATH|OWNER/REPO   Analyze a local repository or GitHub repository (repeatable)
   --repos-file=FILE        Read repository targets one per line
   --since=72h              Discovery window when no repositories are supplied (default: 24h)
+  --discovery-slices=N     Split discovery into equal time ranges to avoid GitHub's 1,000-result cap (default: 1)
   --limit=20               Maximum repositories (default: 20)
   --out=DIR                Durable private output root (default: ./runs/psalm-online)
   --scan-timeout=SECONDS   Timeout for each static scan (default: 300)

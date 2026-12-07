@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Psalm\Internal\Online;
 
+use Closure;
 use FilesystemIterator;
 use RecursiveCallbackFilterIterator;
 use RecursiveDirectoryIterator;
@@ -36,6 +37,7 @@ use function is_dir;
 use function is_file;
 use function is_link;
 use function is_string;
+use function intdiv;
 use function json_decode;
 use function min;
 use function mkdir;
@@ -61,9 +63,22 @@ use const JSON_THROW_ON_ERROR;
 /** @internal */
 final class RepositoryManager
 {
+    /**
+     * @param null|Closure(array{
+     *     slice: int,
+     *     slices: int,
+     *     start: string,
+     *     end: string,
+     *     quota: int,
+     *     discovered: int
+     * }): void $discoveryProgress
+     */
     public function __construct(
         private readonly ProcessRunner $processRunner,
         private readonly string $git = 'git',
+        private readonly string $github = 'gh',
+        private readonly ?Closure $discoveryProgress = null,
+        private readonly float $searchInterval = 2.1,
     ) {
     }
 
@@ -86,7 +101,7 @@ final class RepositoryManager
         }
 
         if ($targets === []) {
-            $targets = $this->discover($options->since, $options->limit);
+            $targets = $this->discover($options->since, $options->limit, $options->discoverySlices);
         }
 
         return array_slice(
@@ -160,54 +175,81 @@ final class RepositoryManager
     /**
      * @return list<string>
      */
-    private function discover(string $since, int $limit): array
+    private function discover(string $since, int $limit, int $slices): array
     {
         $seconds = self::duration($since);
-        $cutoff = gmdate('Y-m-d\TH:i:s\Z', time() - $seconds);
+        $now = time();
         $repositories = [];
-        $page = 1;
-        $per_page = min(100, $limit);
-        while (count($repositories) < $limit && $page <= 10) {
-            $result = $this->processRunner->run(
-                [
-                    'gh',
-                    'api',
-                    '-X',
-                    'GET',
-                    'search/repositories',
-                    '-f',
-                    'q=language:PHP is:public pushed:>=' . $cutoff . ' fork:false archived:false',
-                    '-f',
-                    'sort=updated',
-                    '-f',
-                    'order=desc',
-                    '-f',
-                    'per_page=' . $per_page,
-                    '-f',
-                    'page=' . $page,
-                ],
-                getcwd() ?: '.',
-                60,
-            );
-            if ($result->exitCode !== 0) {
-                throw new RuntimeException('GitHub discovery failed: ' . trim($result->stderr));
+        $sliceSeconds = max(1, intdiv($seconds + $slices - 1, $slices));
+        $minimumPerSlice = intdiv($limit, $slices);
+        $extraSlices = $limit % $slices;
+        for ($slice = 0; $slice < $slices; $slice++) {
+            $quota = $minimumPerSlice + ($slice < $extraSlices ? 1 : 0);
+            if ($quota === 0) {
+                continue;
             }
-
-            /** @var mixed $decoded */
-            $decoded = json_decode($result->stdout, true, 512, JSON_THROW_ON_ERROR);
-            if (!is_array($decoded) || !is_array($decoded['items'] ?? null)) {
-                throw new RuntimeException('GitHub discovery returned an unexpected response');
+            $end = $now - $slice * $sliceSeconds;
+            $start = max($now - $seconds, $end - $sliceSeconds);
+            if ($this->discoveryProgress !== null) {
+                ($this->discoveryProgress)([
+                    'slice' => $slice + 1,
+                    'slices' => $slices,
+                    'start' => gmdate('Y-m-d\TH:i:s\Z', $start),
+                    'end' => gmdate('Y-m-d\TH:i:s\Z', $end),
+                    'quota' => $quota,
+                    'discovered' => count($repositories),
+                ]);
             }
-            $items = array_filter($decoded['items'], is_array(...));
-            if ($items === []) {
-                break;
-            }
-            foreach ($items as $item) {
-                if (is_string($item['full_name'] ?? null)) {
-                    $repositories[] = $item['full_name'];
+            $page = 1;
+            $sliceRepositories = [];
+            while (count($sliceRepositories) < $quota && $page <= 10) {
+                if ($this->searchInterval > 0.0 && ($slice > 0 || $page > 1)) {
+                    delay($this->searchInterval);
                 }
+                $perPage = min(100, $quota - count($sliceRepositories));
+                $result = $this->processRunner->run(
+                    [
+                        $this->github,
+                        'api',
+                        '-X',
+                        'GET',
+                        'search/repositories',
+                        '-f',
+                        'q=language:PHP is:public pushed:' . gmdate('Y-m-d\TH:i:s\Z', $start)
+                            . '..' . gmdate('Y-m-d\TH:i:s\Z', $end) . ' fork:false archived:false',
+                        '-f',
+                        'sort=updated',
+                        '-f',
+                        'order=desc',
+                        '-f',
+                        'per_page=' . $perPage,
+                        '-f',
+                        'page=' . $page,
+                    ],
+                    getcwd() ?: '.',
+                    60,
+                );
+                if ($result->exitCode !== 0) {
+                    throw new RuntimeException('GitHub discovery failed: ' . trim($result->stderr));
+                }
+
+                /** @var mixed $decoded */
+                $decoded = json_decode($result->stdout, true, 512, JSON_THROW_ON_ERROR);
+                if (!is_array($decoded) || !is_array($decoded['items'] ?? null)) {
+                    throw new RuntimeException('GitHub discovery returned an unexpected response');
+                }
+                $items = array_filter($decoded['items'], is_array(...));
+                if ($items === []) {
+                    break;
+                }
+                foreach ($items as $item) {
+                    if (is_string($item['full_name'] ?? null)) {
+                        $sliceRepositories[] = $item['full_name'];
+                    }
+                }
+                $page++;
             }
-            $page++;
+            $repositories = array_values(array_unique([...$repositories, ...$sliceRepositories]));
         }
 
         return array_slice($repositories, 0, $limit);

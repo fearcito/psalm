@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Psalm\Internal\Online;
 
 use Amp\Sync\LocalMutex;
+use Composer\Semver\Semver;
 use FilesystemIterator;
 use JsonException;
 use PhpToken;
@@ -417,14 +418,14 @@ final class StackLauncher
         $documentRoot = is_file($root . DIRECTORY_SEPARATOR . 'public' . DIRECTORY_SEPARATOR . 'index.php')
             ? 'public'
             : '';
-        $phpVersion = self::phpVersion($root);
+        $phpVersion = self::selectPhpVersion($root);
         $runtimeImage = $this->phpRuntimeImage($proofDirectory, $phpVersion, $root);
         $dockerfile = $proofDirectory . DIRECTORY_SEPARATOR . 'Dockerfile.php-project';
         file_put_contents($dockerfile, self::phpProjectDockerfile($documentRoot, $phpVersion, $runtimeImage));
         $image = 'psalm-online-php-project:' . $suffix;
         $name = 'psalm-online-php-project-' . $suffix;
         $this->checked(
-            ['docker', 'build', '--no-cache', '--tag', $image, '--file', $dockerfile, $root],
+            ['docker', 'build', '--tag', $image, '--file', $dockerfile, $root],
             $root,
             $this->buildTimeout,
         );
@@ -681,8 +682,21 @@ final class StackLauncher
      * The newest PHP release line that still has every core function the repository calls: `mysql_*` and `ereg*`
      * were removed in PHP 7.0, `each()` and `create_function()` in PHP 8.0.
      */
-    private static function phpVersion(string $root): string
+    public static function selectPhpVersion(string $root): string
     {
+        $constraint = self::composerPhpConstraint($root);
+        if ($constraint !== null) {
+            foreach (['8.4', '8.3', '8.2', '8.1', '8.0', '7.4', '5.6'] as $candidate) {
+                try {
+                    if (Semver::satisfies($candidate . '.0', $constraint)) {
+                        return $candidate;
+                    }
+                } catch (Throwable) {
+                    break;
+                }
+            }
+        }
+
         $version = '8.3';
         $phpFiles = [];
         $definedFunctions = [];
@@ -725,6 +739,35 @@ final class StackLauncher
         }
 
         return $version;
+    }
+
+    private static function composerPhpConstraint(string $root): ?string
+    {
+        $composer = $root . DIRECTORY_SEPARATOR . 'composer.json';
+        if (!is_file($composer)) {
+            return null;
+        }
+        $contents = file_get_contents($composer);
+        if (!is_string($contents)) {
+            return null;
+        }
+        try {
+            /** @var mixed $decoded */
+            $decoded = json_decode($contents, true, 64, JSON_THROW_ON_ERROR);
+        } catch (JsonException) {
+            return null;
+        }
+        if (!is_array($decoded)) {
+            return null;
+        }
+        $require = $decoded['require'] ?? null;
+        if (!is_array($require)) {
+            return null;
+        }
+        if (!isset($require['php']) || !is_string($require['php']) || $require['php'] === '') {
+            return null;
+        }
+        return $require['php'];
     }
 
     /** @return list<lowercase-string> */
@@ -928,11 +971,10 @@ final class StackLauncher
     /** @psalm-pure */
     private static function phpRuntimeDockerfile(string $phpVersion): string
     {
-        if ($phpVersion !== '8.3') {
-            $extensions = $phpVersion === '5.6' ? 'mysql mysqli pdo_mysql' : 'mysqli pdo_mysql';
+        if ($phpVersion === '5.6') {
             return str_replace(
                 ['__PHP_VERSION__', '__EXTENSIONS__'],
-                [$phpVersion, $extensions],
+                [$phpVersion, 'mysql mysqli pdo_mysql'],
                 <<<'DOCKERFILE'
 FROM php:__PHP_VERSION__-apache
 RUN docker-php-ext-install __EXTENSIONS__ && printf 'short_open_tag=On\n' > /usr/local/etc/php/conf.d/psalm-online.ini
@@ -940,15 +982,15 @@ DOCKERFILE,
             );
         }
 
-        return <<<'DOCKERFILE'
-FROM php:8.3-apache
+        return str_replace('__PHP_VERSION__', $phpVersion, <<<'DOCKERFILE'
+FROM php:__PHP_VERSION__-apache
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         git unzip libcurl4-openssl-dev libonig-dev libxml2-dev libzip-dev default-mysql-client \
     && docker-php-ext-install curl mbstring mysqli pdo_mysql xml zip \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=composer:2 /usr/bin/composer /usr/local/bin/composer
-DOCKERFILE;
+DOCKERFILE);
     }
 
     /** @psalm-pure */
@@ -958,8 +1000,9 @@ DOCKERFILE;
         string $runtimeImage,
     ): string {
         $root = $documentRoot === '' ? '/var/www/html' : '/var/www/html/' . $documentRoot;
-        $composer = $phpVersion === '8.3'
-            ? 'RUN if [ -f composer.json ]; then composer install --no-interaction --prefer-dist --no-progress; fi'
+        $composer = $phpVersion !== '5.6'
+            ? 'RUN if [ -f composer.json ]; then git config --global --add safe.directory /var/www/html'
+                . ' && composer install --no-interaction --prefer-dist --no-progress; fi'
             : '';
         $dockerfile = <<<'DOCKERFILE'
 FROM __RUNTIME_IMAGE__

@@ -59,11 +59,14 @@ original and reproduces the attack again. The source repository is never modifie
 ./vendor/bin/psalm online --since=72h --limit=20
 ./vendor/bin/psalm online --since=1h --limit=100 --satori-sync
 ./vendor/bin/psalm online --since=72h --limit=1000 --run-minutes=60 --run-drain-minutes=45
+./vendor/bin/psalm online --since=168h --discovery-slices=168 --limit=20000
 ./vendor/bin/psalm online --parallel-deterministic=10 --parallel-sonnet=2 --parallel-docker=12
 ```
 
 With no `--repo` or `--repos-file`, discovery selects recently updated public PHP repositories through the
-GitHub CLI. The final stdout document and `report.json` use the redacted `psalm-online/v1` JSON schema, while
+GitHub CLI. `--discovery-slices` partitions a large window into equal time ranges, so each range gets its own
+GitHub Search quota instead of silently losing everything after the API's first 1,000 results. The limit must be
+at least the number of slices. The final stdout document and `report.json` use the redacted `psalm-online/v1` JSON schema, while
 progress goes to stderr. The private run directory contains copied checkouts, proof artifacts, patches, bounded
 process logs, full `run.json`, append-only `events.ndjson`, and the atomically replaced `run.partial.json`.
 `--static-only` emits the same schema without executing repository code, for disposable scanners that do not have
@@ -74,6 +77,7 @@ and discovered repositories cannot supply Compose privileges, host mounts, names
 Psalm ignores their Compose file and uses a constrained Dockerfile or generated PHP adapter instead. If there is no
 usable declared image, Psalm generates an Apache container on the newest PHP version that still has every core
 function the code calls (5.6 for `mysql_*()`, 7.4 for `each()`). The stack's `strategy` says which one ran.
+When `composer.json` requires PHP, the generated runtime uses the newest supported release that satisfies it.
 
 The first deterministic operators cover OS command execution (`TaintedShell`), attacker-controlled callable
 execution (`TaintedCallable`), local file inclusion (`TaintedInclude`), and SSRF (`TaintedSSRF`). A fix is marked
@@ -88,6 +92,8 @@ only its own sink marker, effect oracle, and negative control. `--static-paralle
 `--parallel-sonnet`, `--parallel-docker`, and `--max-checkouts` set the ceilings. Set `--parallel-sonnet=0` to disable
 model-assisted ranking. Sonnet is enabled by default only for public discovery; explicitly supplied repositories stay
 deterministic unless `--sonnet-explicit-targets` opts in to sending their bounded source excerpts to the model.
+Runtime-proven exploit and fix recipes persist under the output root and rank matching findings in later runs. Failed
+attempts do not teach the ranker, and deterministic canaries, controls, and the proof sandwich still decide every verdict.
 
 For a bounded production pass, `--run-minutes` includes the drain window. Psalm stops admitting repositories when
 `--run-drain-minutes` remain, lets admitted repositories finish, and caps child processes at the hard deadline. The

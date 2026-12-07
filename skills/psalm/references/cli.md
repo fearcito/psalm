@@ -19,6 +19,10 @@ bounded process logs, byte counts, hashes and exception stacks stay beside it. `
 only locally reproduced findings whose fix also passed the full proof sandwich. The supplied repository is not
 modified.
 
+Use `--discovery-slices=N` when a long window can exceed GitHub Search's 1,000-result cap. Psalm gives each equal
+time range its own query quota; `--limit` must be at least `N`. The output root also keeps only runtime-proven
+exploit/fix recipes, which rank matching findings in later runs without changing deterministic verdicts.
+
 Use `--static-only` to emit the same schema without executing repository code. Remote and discovered repositories
 never run their Compose model against the Docker daemon; only an explicitly selected local path can use its Compose
 file. A terminal state other than `completed` exits nonzero, including repository errors and the hard deadline.

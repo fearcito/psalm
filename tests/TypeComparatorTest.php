@@ -27,7 +27,6 @@ use Psalm\Type\Atomic\TNonEmptyNonspecificLiteralString;
 use Psalm\Type\Atomic\TNonEmptyString;
 use Psalm\Type\Atomic\TNonFalsyString;
 use Psalm\Type\Atomic\TNamedObject;
-use Psalm\Type\Atomic\TObject;
 use Psalm\Type\Atomic\TNumericString;
 use Psalm\Type\Atomic\TPropertiesOf;
 use Psalm\Type\Atomic\TSingleLetter;
@@ -64,9 +63,8 @@ final class TypeComparatorTest extends TestCase
     public function testObjectBoundInAnIntersectionIsComparedAsObject(): void
     {
         $class = self::class;
-        $input = new TNamedObject($class, extra_types: [
-            'object' => new TObject(),
-        ]);
+        $input = Type::parseString($class . '&object')->getSingleAtomic();
+        self::assertInstanceOf(TNamedObject::class, $input);
 
         $this->assertTrue(ObjectComparator::isShallowlyContainedBy(
             $this->project_analyzer->getCodebase(),

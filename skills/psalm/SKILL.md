@@ -87,6 +87,9 @@ vendor/bin/psalm --no-progress --output-format=compact src/Foo.php src/Bar.php
   one-thread scans, ten deterministic verification lanes and two bounded Sonnet request-ranking lanes under a shared
   twelve-session Docker cap. Sonnet never supplies payloads or verdicts; `--parallel-sonnet=0` disables it.
   It only receives public-discovery source unless `--sonnet-explicit-targets` explicitly opts in other targets.
+  For a discovery window that can exceed GitHub Search's 1,000-result cap, partition it with
+  `--discovery-slices=N` and set `--limit` to at least `N`. Proven exploit/fix recipes persist below `--out` and
+  prioritize matching findings in later runs; failed attempts are not learned.
 - After changing `psalm.xml`, stubs or `composer.json`, add `--no-cache` once.
 - Other output formats (`count`, `json-summary`, `by-issue-level`), cache and threads, `--stats`,
   `--show-info`, `--find-references-to`: [references/cli.md](references/cli.md).
