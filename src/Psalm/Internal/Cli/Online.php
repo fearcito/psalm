@@ -921,7 +921,12 @@ final class Online
         $commit = getenv('PSALM_ONLINE_COMMIT');
         if (!is_string($commit) || preg_match('/^[0-9a-f]{40}$/', $commit) !== 1) {
             try {
-                $result = $processRunner->run(['git', 'rev-parse', 'HEAD'], dirname($psalm), 30);
+                $directory = dirname($psalm);
+                $result = $processRunner->run(
+                    ['git', '-c', 'safe.directory=' . $directory, 'rev-parse', 'HEAD'],
+                    $directory,
+                    30,
+                );
                 $candidate = trim($result->stdout);
                 $commit = $result->exitCode === 0 && preg_match('/^[0-9a-f]{40}$/', $candidate) === 1
                     ? $candidate
