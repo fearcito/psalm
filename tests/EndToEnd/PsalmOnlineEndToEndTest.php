@@ -23,6 +23,7 @@ use function array_unique;
 use function bin2hex;
 use function chmod;
 use function dirname;
+use function explode;
 use function file_get_contents;
 use function file_put_contents;
 use function filesize;
@@ -38,9 +39,11 @@ use function random_bytes;
 use function sort;
 use function str_repeat;
 use function str_replace;
+use function str_starts_with;
 use function strlen;
 use function substr_count;
 use function sys_get_temp_dir;
+use function trim;
 
 use const DIRECTORY_SEPARATOR;
 use const JSON_THROW_ON_ERROR;
@@ -628,7 +631,6 @@ final class PsalmOnlineEndToEndTest extends TestCase
                     'online',
                     '--repo=' . $workspace . DIRECTORY_SEPARATOR . 'served',
                     '--repo=' . $workspace . DIRECTORY_SEPARATOR . 'legacy',
-                    '--repo=' . $workspace . DIRECTORY_SEPARATOR . 'startup-failure',
                     '--out=' . $workspace . DIRECTORY_SEPARATOR . 'runs',
                     '--no-progress',
                 ],
@@ -673,7 +675,6 @@ final class PsalmOnlineEndToEndTest extends TestCase
                     'app/tools/interpolated.php',
                     'app/tools/quoted.php',
                     'lookup.php',
-                    'public/failing.php',
                 ],
                 array_keys($findings),
             );
@@ -770,22 +771,6 @@ final class PsalmOnlineEndToEndTest extends TestCase
             self::assertSame('5.6', $legacy['php_version'] ?? null);
             self::assertSame('dockerfile', $legacy['declared_strategy'] ?? null);
             self::assertStringContainsString('missing-base-image', $legacy['declared_build_failure'] ?? '');
-
-            // A declared image that builds but exits during startup falls back to the generated adapter.
-            $startupFailure = $findings['public/failing.php'];
-            self::assertTrue($startupFailure['fix']['proven'] ?? false);
-            /** @var mixed $startupStack */
-            $startupStack = $startupFailure['verification']['stack'] ?? [];
-            self::assertIsArray($startupStack);
-            self::assertSame('php-project-adapter', $startupStack['strategy'] ?? null);
-            self::assertSame('dockerfile', $startupStack['declared_strategy'] ?? null);
-            /** @var mixed $startupFailureReason */
-            $startupFailureReason = $startupStack['declared_launch_failure'] ?? null;
-            self::assertIsString($startupFailureReason);
-            self::assertStringContainsString(
-                'stopped during startup',
-                $startupFailureReason,
-            );
         } finally {
             $filesystem->remove($workspace);
         }
@@ -793,8 +778,74 @@ final class PsalmOnlineEndToEndTest extends TestCase
 
     public function testOnlineFallsBackWhenDeclaredDockerfileHasNoPort(): void
     {
-        $fixture = __DIR__ . '/../fixtures/PsalmOnlineStacks/missing-port';
-        $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnlineMissingPort-' . bin2hex(random_bytes(8));
+        $result = $this->runOnlineStackFixture('missing-port');
+
+        self::assertStringContainsString(
+            '"command":["docker","image","rm","-f","--no-prune","psalm-online-project:',
+            $result['events'],
+        );
+        $finding = $result['finding'];
+        self::assertTrue($finding['verification']['exploited'] ?? false);
+        self::assertTrue($finding['fix']['proven'] ?? false);
+        /** @var mixed $stack */
+        $stack = $finding['verification']['stack'] ?? [];
+        self::assertIsArray($stack);
+        self::assertSame('php-project-adapter', $stack['strategy'] ?? null);
+        self::assertSame('dockerfile', $stack['declared_strategy'] ?? null);
+        /** @var mixed $declaredFailure */
+        $declaredFailure = $stack['declared_launch_failure'] ?? null;
+        self::assertIsString($declaredFailure);
+        self::assertStringContainsString('does not expose an HTTP port', $declaredFailure);
+    }
+
+    public function testOnlineFallsBackWhenDeclaredContainerStopsDuringStartup(): void
+    {
+        $result = $this->runOnlineStackFixture('startup-failure');
+        $portAttempts = [];
+        foreach (explode("\n", trim($result['events'])) as $line) {
+            /** @var mixed $event */
+            $event = json_decode($line, true, 512, JSON_THROW_ON_ERROR);
+            self::assertIsArray($event);
+            $command = $event['command'] ?? null;
+            if (($event['event'] ?? null) !== 'process.started'
+                || !is_array($command)
+                || ($command[0] ?? null) !== 'docker'
+                || ($command[1] ?? null) !== 'port'
+                || !is_string($command[2] ?? null)
+                || !str_starts_with($command[2], 'psalm-online-project-')
+            ) {
+                continue;
+            }
+            $portAttempts[$command[2]] = ($portAttempts[$command[2]] ?? 0) + 1;
+        }
+        self::assertNotSame([], $portAttempts);
+        $maximumPortAttempts = 0;
+        foreach ($portAttempts as $attempts) {
+            if ($attempts > $maximumPortAttempts) {
+                $maximumPortAttempts = $attempts;
+            }
+        }
+        self::assertLessThanOrEqual(2, $maximumPortAttempts);
+
+        $finding = $result['finding'];
+        self::assertTrue($finding['verification']['exploited'] ?? false);
+        self::assertTrue($finding['fix']['proven'] ?? false);
+        /** @var mixed $stack */
+        $stack = $finding['verification']['stack'] ?? [];
+        self::assertIsArray($stack);
+        self::assertSame('php-project-adapter', $stack['strategy'] ?? null);
+        self::assertSame('dockerfile', $stack['declared_strategy'] ?? null);
+        /** @var mixed $declaredFailure */
+        $declaredFailure = $stack['declared_launch_failure'] ?? null;
+        self::assertIsString($declaredFailure);
+        self::assertStringContainsString('stopped during startup', $declaredFailure);
+    }
+
+    /** @return array{finding: array<array-key, mixed>, events: string} */
+    private function runOnlineStackFixture(string $name): array
+    {
+        $fixture = __DIR__ . '/../fixtures/PsalmOnlineStacks/' . $name;
+        $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnlineStack-' . bin2hex(random_bytes(8));
         $filesystem = new Filesystem();
         $filesystem->mirror($fixture, $workspace);
 
@@ -827,28 +878,11 @@ final class PsalmOnlineEndToEndTest extends TestCase
             self::assertIsArray($private);
             $events = file_get_contents($runs[0] . '/events.ndjson');
             self::assertIsString($events);
-            self::assertStringContainsString(
-                '"command":["docker","image","rm","-f","--no-prune","psalm-online-project:',
-                $events,
-            );
             $findings = $private['findings'] ?? null;
             self::assertIsArray($findings);
             $finding = $findings[0] ?? null;
             self::assertIsArray($finding);
-            self::assertTrue($finding['verification']['exploited'] ?? false);
-            self::assertTrue($finding['fix']['proven'] ?? false);
-            /** @var mixed $stack */
-            $stack = $finding['verification']['stack'] ?? [];
-            self::assertIsArray($stack);
-            self::assertSame('php-project-adapter', $stack['strategy'] ?? null);
-            self::assertSame('dockerfile', $stack['declared_strategy'] ?? null);
-            /** @var mixed $declaredFailure */
-            $declaredFailure = $stack['declared_launch_failure'] ?? null;
-            self::assertIsString($declaredFailure);
-            self::assertStringContainsString(
-                'does not expose an HTTP port',
-                $declaredFailure,
-            );
+            return ['finding' => $finding, 'events' => $events];
         } finally {
             $filesystem->remove($workspace);
         }

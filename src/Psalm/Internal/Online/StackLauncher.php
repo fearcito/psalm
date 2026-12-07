@@ -514,6 +514,9 @@ final class StackLauncher
             if ($result->exitCode === 0 && $published !== null) {
                 return $published;
             }
+            if (!$this->containerRunning($name, $root)) {
+                throw $this->stoppedContainer($name, $root);
+            }
             delay(0.05);
         } while (microtime(true) < $deadline);
 
@@ -546,17 +549,25 @@ final class StackLauncher
     private function requireStableContainer(string $name, string $root): void
     {
         delay(0.1);
+        if (!$this->containerRunning($name, $root)) {
+            throw $this->stoppedContainer($name, $root);
+        }
+    }
+
+    private function containerRunning(string $name, string $root): bool
+    {
         $state = $this->processRunner->run(
             ['docker', 'inspect', '--format', '{{.State.Running}} {{.State.ExitCode}}', $name],
             $root,
             $this->launchTimeout,
         );
-        if ($state->exitCode === 0 && str_starts_with(trim($state->stdout), 'true ')) {
-            return;
-        }
+        return $state->exitCode === 0 && str_starts_with(trim($state->stdout), 'true ');
+    }
 
+    private function stoppedContainer(string $name, string $root): RuntimeException
+    {
         $logs = $this->processRunner->run(['docker', 'logs', $name], $root, $this->launchTimeout);
-        throw new RuntimeException(
+        return new RuntimeException(
             'operational-failure: Docker application container stopped during startup: '
             . trim($logs->stderr . "\n" . $logs->stdout),
         );
