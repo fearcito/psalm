@@ -24,11 +24,13 @@ use function array_keys;
 use function array_unique;
 use function bin2hex;
 use function chmod;
+use function count;
 use function dirname;
 use function explode;
 use function file_get_contents;
 use function file_put_contents;
 use function filesize;
+use function function_exists;
 use function glob;
 use function hash;
 use function hash_file;
@@ -37,6 +39,7 @@ use function is_string;
 use function json_decode;
 use function json_encode;
 use function ksort;
+use function microtime;
 use function random_bytes;
 use function sort;
 use function str_repeat;
@@ -46,10 +49,12 @@ use function strlen;
 use function substr_count;
 use function sys_get_temp_dir;
 use function trim;
+use function usleep;
 
 use const DIRECTORY_SEPARATOR;
 use const JSON_THROW_ON_ERROR;
 use const PHP_BINARY;
+use const SIGTERM;
 
 final class PsalmOnlineEndToEndTest extends TestCase
 {
@@ -241,6 +246,80 @@ SH;
             self::assertLessThanOrEqual(4_000, strlen($message));
             self::assertStringEndsWith('-message-tail', $diagnostic['message']);
         } finally {
+            $filesystem->remove($workspace);
+        }
+    }
+
+    public function testOnlineInterruptedCheckpointIncludesPersistedFindings(): void
+    {
+        if (!function_exists('pcntl_signal')) {
+            self::markTestSkipped('pcntl is required to verify interrupted checkpoints');
+        }
+
+        $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnlineInterrupt-' . bin2hex(random_bytes(8));
+        $repository = $workspace . '/repository';
+        $filesystem = new Filesystem();
+        $filesystem->mkdir($repository);
+        $process = null;
+
+        try {
+            for ($file = 0; $file < 400; $file++) {
+                file_put_contents(
+                    $repository . '/finding-' . $file . '.php',
+                    "<?php\ninclude \$_GET['path'];\n",
+                );
+            }
+            $process = self::newProcess(
+                [
+                    PHP_BINARY,
+                    $this->psalm,
+                    'online',
+                    '--repo=' . $repository,
+                    '--static-only',
+                    '--no-fix',
+                    '--no-progress',
+                    '--out=' . $workspace . '/output',
+                ],
+                dirname($this->psalm),
+                self::agentEnvVarsToUnset(),
+            );
+            $process->start();
+
+            $deadline = microtime(true) + 60.0;
+            $checkpoint = null;
+            do {
+                $eventLogs = glob($workspace . '/output/runs/*/events.ndjson');
+                if (is_array($eventLogs)
+                    && count($eventLogs) === 1
+                    && substr_count((string) file_get_contents($eventLogs[0]), '"event":"finding.persisted"') >= 11
+                ) {
+                    $checkpoint = dirname($eventLogs[0]) . '/run.partial.json';
+                    break;
+                }
+                usleep(1_000);
+            } while ($process->isRunning() && microtime(true) < $deadline);
+
+            self::assertTrue($process->isRunning(), 'The run finished before its durable checkpoint advanced');
+            self::assertIsString($checkpoint);
+            $process->signal(SIGTERM);
+            $process->wait();
+
+            /** @var mixed $interrupted */
+            $interrupted = json_decode(
+                (string) file_get_contents($checkpoint),
+                true,
+                512,
+                JSON_THROW_ON_ERROR,
+            );
+            self::assertIsArray($interrupted);
+            self::assertSame('interrupted', $interrupted['status'] ?? null);
+            self::assertGreaterThanOrEqual(10, $interrupted['summary']['static_findings'] ?? 0);
+            self::assertSame([$repository], $interrupted['repositories'] ?? null);
+            self::assertSame([], $interrupted['not_admitted_repositories'] ?? null);
+        } finally {
+            if ($process?->isRunning()) {
+                $process->stop(5, SIGTERM);
+            }
             $filesystem->remove($workspace);
         }
     }

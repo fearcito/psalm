@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Psalm\Internal\Cli;
 
+use Closure;
 use InvalidArgumentException;
 use Psalm\Internal\CliUtils;
 use Psalm\Internal\Mcp\ProcessGroup;
@@ -303,6 +304,39 @@ final class Online
             }
 
             $attemptedTargets[] = $target;
+            /**
+             * @param array<string, mixed> $currentRepositoryRun
+             * @param list<array<string, mixed>> $currentFindings
+             * @param list<array<string, mixed>> $currentRepositoryErrors
+             */
+            $checkpoint = static function (
+                array $currentRepositoryRun,
+                array $currentFindings,
+                array $currentRepositoryErrors,
+            ) use (
+                $recorder,
+                $runDirectory,
+                $attemptedTargets,
+                $targets,
+                $findings,
+                $repositoryErrors,
+                $repositoryRuns,
+                $runWindow,
+                $run,
+            ): void {
+                self::checkpoint(
+                    $recorder,
+                    $runDirectory,
+                    $attemptedTargets,
+                    array_slice($targets, count($attemptedTargets)),
+                    [...$findings, ...$currentFindings],
+                    [...$repositoryErrors, ...$currentRepositoryErrors],
+                    [...$repositoryRuns, $currentRepositoryRun],
+                    $recorder->diagnostics(),
+                    $runWindow,
+                    $run,
+                );
+            };
             $result = self::runRepository(
                 $target,
                 $checkouts,
@@ -314,6 +348,7 @@ final class Online
                 $processRunner,
                 $options,
                 $recorder,
+                $checkpoint,
             );
             $repositoryRuns[] = $result['repository_run'];
             $findings = [...$findings, ...$result['findings']];
@@ -352,6 +387,11 @@ final class Online
      *     repository_errors: list<array<string, mixed>>,
      *     deadline_reached: bool
      * }
+     * @param Closure(
+     *     array<string, mixed>,
+     *     list<array<string, mixed>>,
+     *     list<array<string, mixed>>
+     * ): void $checkpoint
      */
     private static function runRepository(
         string $target,
@@ -364,6 +404,7 @@ final class Online
         ProcessRunner $processRunner,
         Options $options,
         RunRecorder $recorder,
+        Closure $checkpoint,
     ): array {
         $repositoryStarted = microtime(true);
         $localTarget = RepositoryManager::isLocalTarget($target);
@@ -392,6 +433,7 @@ final class Online
             'repository' => $target,
             'declared_compose_allowed' => $localTarget,
         ]);
+        $checkpoint($repositoryRun, $findings, $repositoryErrors);
         self::progress($options, 'materializing ' . $target);
         try {
             $recorder->event('repository.materialize.started', ['repository' => $target]);
@@ -406,6 +448,7 @@ final class Online
                 'duration_ms' => self::elapsedMilliseconds($phaseStarted),
                 'revision' => $revision,
             ]);
+            $checkpoint($repositoryRun, $findings, $repositoryErrors);
             $recorder->progress(['repository' => $target, 'phase' => 'materialize', 'outcome' => 'success']);
 
             self::progress($options, 'scanning ' . $target);
@@ -421,6 +464,7 @@ final class Online
                 'duration_ms' => self::elapsedMilliseconds($phaseStarted),
                 'finding_count' => count($scannedFindings),
             ]);
+            $checkpoint($repositoryRun, $findings, $repositoryErrors);
             $recorder->progress([
                 'repository' => $target,
                 'phase' => 'scan',
@@ -454,6 +498,9 @@ final class Online
                     'repository' => $target,
                     'finding' => $fingerprint,
                 ]);
+                if (count($findings) === 1 || count($findings) % 10 === 0) {
+                    $checkpoint($repositoryRun, $findings, $repositoryErrors);
+                }
                 $recorder->progress([
                     'repository' => $target,
                     'phase' => 'verify',
@@ -471,6 +518,7 @@ final class Online
                 'duration_ms' => self::elapsedMilliseconds($repositoryStarted),
                 'finding_count' => count($scannedFindings),
             ]);
+            $checkpoint($repositoryRun, $findings, $repositoryErrors);
         } catch (RunDeadlineReached) {
             $phases[$phase] = [
                 'outcome' => 'deadline-reached',
@@ -484,6 +532,7 @@ final class Online
                 'reason_code' => 'run/deadline-reached',
                 'duration_ms' => self::elapsedMilliseconds($repositoryStarted),
             ]);
+            $checkpoint($repositoryRun, $findings, $repositoryErrors);
             self::progress($options, 'run deadline reached while processing ' . $target);
             return [
                 'repository_run' => $repositoryRun,
@@ -516,6 +565,7 @@ final class Online
                 'diagnostic_id' => $diagnostic['id'],
                 'duration_ms' => self::elapsedMilliseconds($repositoryStarted),
             ]);
+            $checkpoint($repositoryRun, $findings, $repositoryErrors);
             self::progress($options, 'repository failed: ' . $target . ': ' . $e->getMessage());
         }
 
