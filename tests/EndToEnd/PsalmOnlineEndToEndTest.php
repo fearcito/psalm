@@ -161,12 +161,15 @@ final class PsalmOnlineEndToEndTest extends TestCase
         $filesystem->mkdir($workspace);
         $github = $workspace . '/gh';
         $calls = $workspace . '/calls';
+        $response = json_encode([
+            'items' => array_fill(0, 100, ['full_name' => 'acme/app']),
+        ], JSON_THROW_ON_ERROR);
         $script = <<<'SH'
 #!/bin/sh
 printf '%s\n' "$*" >> '__CALLS__'
-printf '%s\n' '{"items":[{"full_name":"acme/app"}]}'
+printf '%s\n' '__RESPONSE__'
 SH;
-        file_put_contents($github, str_replace('__CALLS__', $calls, $script));
+        file_put_contents($github, str_replace(['__CALLS__', '__RESPONSE__'], [$calls, $response], $script));
         chmod($github, 0700);
 
         try {
@@ -175,7 +178,7 @@ SH;
                 'online',
                 '--since=7d',
                 '--discovery-slices=3',
-                '--limit=3',
+                '--limit=360',
             ]);
             $targets = (new RepositoryManager(
                 new ProcessRunner(),
@@ -186,8 +189,11 @@ SH;
             self::assertSame(['acme/app'], $targets);
             $queries = file($calls, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
             self::assertIsArray($queries);
-            self::assertCount(3, $queries);
-            self::assertCount(3, array_unique($queries));
+            self::assertCount(6, $queries);
+            self::assertCount(6, array_unique($queries));
+            foreach ($queries as $query) {
+                self::assertStringContainsString('per_page=100', $query);
+            }
         } finally {
             $filesystem->remove($workspace);
         }

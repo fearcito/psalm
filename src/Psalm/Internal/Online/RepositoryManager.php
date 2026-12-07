@@ -202,11 +202,11 @@ final class RepositoryManager
             }
             $page = 1;
             $sliceRepositories = [];
+            $perPage = min(100, $quota);
             while (count($sliceRepositories) < $quota && $page <= 10) {
                 if ($this->searchInterval > 0.0 && ($slice > 0 || $page > 1)) {
                     delay($this->searchInterval);
                 }
-                $perPage = min(100, $quota - count($sliceRepositories));
                 $result = $this->processRunner->run(
                     [
                         $this->github,
@@ -249,7 +249,10 @@ final class RepositoryManager
                 }
                 $page++;
             }
-            $repositories = array_values(array_unique([...$repositories, ...$sliceRepositories]));
+            $repositories = array_values(array_unique([
+                ...$repositories,
+                ...array_slice($sliceRepositories, 0, $quota),
+            ]));
         }
 
         return array_slice($repositories, 0, $limit);
