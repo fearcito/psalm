@@ -35,11 +35,13 @@ use function glob;
 use function hash;
 use function hash_file;
 use function is_array;
+use function is_file;
 use function is_string;
 use function json_decode;
 use function json_encode;
 use function ksort;
 use function microtime;
+use function posix_kill;
 use function random_bytes;
 use function sort;
 use function str_repeat;
@@ -54,6 +56,7 @@ use function usleep;
 use const DIRECTORY_SEPARATOR;
 use const JSON_THROW_ON_ERROR;
 use const PHP_BINARY;
+use const SIGKILL;
 use const SIGTERM;
 
 final class PsalmOnlineEndToEndTest extends TestCase
@@ -319,6 +322,73 @@ SH;
         } finally {
             if ($process?->isRunning()) {
                 $process->stop(5, SIGTERM);
+            }
+            $filesystem->remove($workspace);
+        }
+    }
+
+    public function testOnlineSignalUnwindsCleanup(): void
+    {
+        if (!function_exists('pcntl_signal') || !function_exists('posix_kill')) {
+            self::markTestSkipped('pcntl and posix are required to verify signal cleanup');
+        }
+
+        $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnlineSignal-' . bin2hex(random_bytes(8));
+        $filesystem = new Filesystem();
+        $filesystem->mkdir($workspace);
+        $script = $workspace . '/signal.php';
+        $ready = $workspace . '/ready';
+        $cleaned = $workspace . '/cleaned';
+        $process = null;
+        file_put_contents($script, <<<'PHP'
+<?php
+require $argv[4];
+$recorder = new Psalm\Internal\Online\RunRecorder($argv[1]);
+$recorder->checkpoint(['schema' => 'psalm-online/v1', 'status' => 'running']);
+$recorder->installFailureHandlers(static function (): void {
+});
+$runner = new Psalm\Internal\Online\ProcessRunner(null, $recorder);
+$exit = 0;
+try {
+    $runner->run(
+        [PHP_BINARY, '-r', 'file_put_contents($argv[1], (string) getmypid()); while (true) { usleep(10_000); }', $argv[2]],
+        $argv[1],
+        60,
+    );
+} catch (Psalm\Internal\Online\RunInterrupted $interrupted) {
+    $exit = 128 + $interrupted->signal;
+} finally {
+    file_put_contents($argv[3], 'cleaned');
+}
+exit($exit);
+PHP);
+
+        try {
+            $process = self::newProcess(
+                [PHP_BINARY, $script, $workspace . '/run', $ready, $cleaned, dirname($this->psalm) . '/vendor/autoload.php'],
+                $workspace,
+                self::agentEnvVarsToUnset(),
+            );
+            $process->start();
+            $deadline = microtime(true) + 30.0;
+            while (!is_file($ready) && $process->isRunning() && microtime(true) < $deadline) {
+                usleep(1_000);
+            }
+            self::assertTrue($process->isRunning());
+
+            $process->signal(SIGTERM);
+            self::assertSame(143, $process->wait(), $process->getErrorOutput());
+            self::assertFileExists($cleaned);
+            self::assertFalse(posix_kill((int) trim((string) file_get_contents($ready)), 0));
+        } finally {
+            if ($process?->isRunning()) {
+                $process->stop(5, SIGTERM);
+            }
+            if (is_file($ready)) {
+                $pid = (int) trim((string) file_get_contents($ready));
+                if (posix_kill($pid, 0)) {
+                    posix_kill($pid, SIGKILL);
+                }
             }
             $filesystem->remove($workspace);
         }

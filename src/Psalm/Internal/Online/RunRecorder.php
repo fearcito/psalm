@@ -267,9 +267,9 @@ final class RunRecorder
                 $checkpoint['status'] = 'interrupted';
                 $checkpoint['outcome_reason_code'] = 'run/signal';
                 $this->checkpoint($checkpoint);
-                $onInterrupted();
                 $this->finished = true;
-                exit(128 + $received);
+                $onInterrupted();
+                throw new RunInterrupted($received);
             });
         }
     }

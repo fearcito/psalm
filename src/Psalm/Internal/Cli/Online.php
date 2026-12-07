@@ -14,6 +14,7 @@ use Psalm\Internal\Online\ProcessRunner;
 use Psalm\Internal\Online\PublicReport;
 use Psalm\Internal\Online\RepositoryManager;
 use Psalm\Internal\Online\RunDeadlineReached;
+use Psalm\Internal\Online\RunInterrupted;
 use Psalm\Internal\Online\RunRecorder;
 use Psalm\Internal\Online\RunWindow;
 use Psalm\Internal\Online\SatoriSynchronizer;
@@ -225,6 +226,8 @@ final class Online
         } catch (InvalidArgumentException $e) {
             fwrite(STDERR, $e->getMessage() . PHP_EOL . self::help());
             return 2;
+        } catch (RunInterrupted $e) {
+            return 128 + $e->signal;
         } catch (Throwable $e) {
             if ($recorder !== null) {
                 try {
@@ -519,6 +522,8 @@ final class Online
                 'finding_count' => count($scannedFindings),
             ]);
             $checkpoint($repositoryRun, $findings, $repositoryErrors);
+        } catch (RunInterrupted $e) {
+            throw $e;
         } catch (RunDeadlineReached) {
             $phases[$phase] = [
                 'outcome' => 'deadline-reached',
@@ -750,7 +755,7 @@ final class Online
             ];
 
             return self::persistFinding($findingArtifacts, $finding);
-        } catch (RunDeadlineReached $e) {
+        } catch (RunDeadlineReached|RunInterrupted $e) {
             if ($file !== null && $original !== null) {
                 file_put_contents($file, $original);
             }

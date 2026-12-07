@@ -103,11 +103,22 @@ final class ProcessRunner
             throw new RuntimeException('Command timed out: ' . implode(' ', $command), 0, $e);
         } catch (Throwable $e) {
             if ($capture !== null) {
-                $this->recorder?->finishProcess($capture['id'], [
-                    'outcome' => 'failed',
-                    'reason_code' => 'process/failed',
-                    'error_class' => $e::class,
-                ]);
+                if ($e instanceof RunInterrupted) {
+                    try {
+                        $running->stop();
+                    } catch (Throwable) {
+                    }
+                    $this->recorder?->finishProcess($capture['id'], [
+                        'outcome' => 'interrupted',
+                        'reason_code' => 'run/signal',
+                    ]);
+                } else {
+                    $this->recorder?->finishProcess($capture['id'], [
+                        'outcome' => 'failed',
+                        'reason_code' => 'process/failed',
+                        'error_class' => $e::class,
+                    ]);
+                }
             }
             throw $e;
         }

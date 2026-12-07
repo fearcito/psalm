@@ -58,12 +58,12 @@ final class ManagedProcess
         );
     }
 
-    public function stop(): ProcessResult
+    public function stop(): void
     {
         if ($this->process->isRunning()) {
             ProcessGroup::kill($this->process);
         }
 
-        return $this->join();
+        $this->join();
     }
 }
