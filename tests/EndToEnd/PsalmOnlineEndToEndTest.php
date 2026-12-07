@@ -206,7 +206,10 @@ final class PsalmOnlineEndToEndTest extends TestCase
                         'stdout' => 'raw HTTP response',
                         'output_safety' => 'oracle-proof',
                     ],
-                    'stack' => ['declared_build_failure' => 'secret build output'],
+                    'stack' => [
+                        'declared_build_failure' => 'secret build output',
+                        'declared_launch_failure' => 'secret launch output',
+                    ],
                 ],
             ]],
         ]);
@@ -216,6 +219,7 @@ final class PsalmOnlineEndToEndTest extends TestCase
         self::assertStringNotContainsString('control-secret', $json);
         self::assertStringNotContainsString('raw HTTP response', $json);
         self::assertStringNotContainsString('secret process output', $json);
+        self::assertStringNotContainsString('secret launch output', $json);
         self::assertStringNotContainsString('/private/run', $json);
         $findings = $report['findings'] ?? null;
         self::assertIsArray($findings);
@@ -624,6 +628,7 @@ final class PsalmOnlineEndToEndTest extends TestCase
                     'online',
                     '--repo=' . $workspace . DIRECTORY_SEPARATOR . 'served',
                     '--repo=' . $workspace . DIRECTORY_SEPARATOR . 'legacy',
+                    '--repo=' . $workspace . DIRECTORY_SEPARATOR . 'startup-failure',
                     '--out=' . $workspace . DIRECTORY_SEPARATOR . 'runs',
                     '--no-progress',
                 ],
@@ -668,6 +673,7 @@ final class PsalmOnlineEndToEndTest extends TestCase
                     'app/tools/interpolated.php',
                     'app/tools/quoted.php',
                     'lookup.php',
+                    'public/failing.php',
                 ],
                 array_keys($findings),
             );
@@ -764,6 +770,85 @@ final class PsalmOnlineEndToEndTest extends TestCase
             self::assertSame('5.6', $legacy['php_version'] ?? null);
             self::assertSame('dockerfile', $legacy['declared_strategy'] ?? null);
             self::assertStringContainsString('missing-base-image', $legacy['declared_build_failure'] ?? '');
+
+            // A declared image that builds but exits during startup falls back to the generated adapter.
+            $startupFailure = $findings['public/failing.php'];
+            self::assertTrue($startupFailure['fix']['proven'] ?? false);
+            /** @var mixed $startupStack */
+            $startupStack = $startupFailure['verification']['stack'] ?? [];
+            self::assertIsArray($startupStack);
+            self::assertSame('php-project-adapter', $startupStack['strategy'] ?? null);
+            self::assertSame('dockerfile', $startupStack['declared_strategy'] ?? null);
+            /** @var mixed $startupFailureReason */
+            $startupFailureReason = $startupStack['declared_launch_failure'] ?? null;
+            self::assertIsString($startupFailureReason);
+            self::assertStringContainsString(
+                'stopped during startup',
+                $startupFailureReason,
+            );
+        } finally {
+            $filesystem->remove($workspace);
+        }
+    }
+
+    public function testOnlineFallsBackWhenDeclaredDockerfileHasNoPort(): void
+    {
+        $fixture = __DIR__ . '/../fixtures/PsalmOnlineStacks/missing-port';
+        $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnlineMissingPort-' . bin2hex(random_bytes(8));
+        $filesystem = new Filesystem();
+        $filesystem->mirror($fixture, $workspace);
+
+        try {
+            $process = self::newProcess(
+                [
+                    PHP_BINARY,
+                    $this->psalm,
+                    'online',
+                    '--repo=' . $workspace,
+                    '--out=' . $workspace . DIRECTORY_SEPARATOR . 'runs',
+                    '--no-progress',
+                ],
+                dirname($this->psalm),
+                self::agentEnvVarsToUnset(),
+            );
+            $process->setTimeout(600);
+            $process->mustRun();
+
+            $runs = glob($workspace . '/runs/runs/*');
+            self::assertIsArray($runs);
+            self::assertCount(1, $runs);
+            /** @var mixed $private */
+            $private = json_decode(
+                (string) file_get_contents($runs[0] . '/run.json'),
+                true,
+                512,
+                JSON_THROW_ON_ERROR,
+            );
+            self::assertIsArray($private);
+            $events = file_get_contents($runs[0] . '/events.ndjson');
+            self::assertIsString($events);
+            self::assertStringContainsString(
+                '"command":["docker","image","rm","-f","--no-prune","psalm-online-project:',
+                $events,
+            );
+            $findings = $private['findings'] ?? null;
+            self::assertIsArray($findings);
+            $finding = $findings[0] ?? null;
+            self::assertIsArray($finding);
+            self::assertTrue($finding['verification']['exploited'] ?? false);
+            self::assertTrue($finding['fix']['proven'] ?? false);
+            /** @var mixed $stack */
+            $stack = $finding['verification']['stack'] ?? [];
+            self::assertIsArray($stack);
+            self::assertSame('php-project-adapter', $stack['strategy'] ?? null);
+            self::assertSame('dockerfile', $stack['declared_strategy'] ?? null);
+            /** @var mixed $declaredFailure */
+            $declaredFailure = $stack['declared_launch_failure'] ?? null;
+            self::assertIsString($declaredFailure);
+            self::assertStringContainsString(
+                'does not expose an HTTP port',
+                $declaredFailure,
+            );
         } finally {
             $filesystem->remove($workspace);
         }

@@ -15,6 +15,8 @@ use SplFileInfo;
 use Throwable;
 use stdClass;
 
+use function Amp\delay;
+
 use function array_filter;
 use function array_key_first;
 use function array_keys;
@@ -47,7 +49,6 @@ use function strlen;
 use function strtolower;
 use function substr;
 use function trim;
-use function usleep;
 
 use const DIRECTORY_SEPARATOR;
 use const JSON_PRETTY_PRINT;
@@ -134,7 +135,9 @@ final class StackLauncher
                             $cleanup,
                             $fallback,
                         );
-                } catch (StackBuildFailed $e) {
+                } catch (RunDeadlineReached $e) {
+                    throw $e;
+                } catch (RuntimeException $e) {
                     // The commands the declared strategy added come first in $cleanup.
                     foreach (array_slice($cleanup, 0, count($cleanup) - count($base)) as $command) {
                         try {
@@ -148,10 +151,13 @@ final class StackLauncher
                         }
                     }
                     $cleanup = $base;
+                    $failure = $e instanceof StackBuildFailed
+                        ? ['declared_build_failure' => self::failureSummary($e->getMessage())]
+                        : ['declared_launch_failure' => self::failureSummary($e->getMessage())];
                     $fallback = [
                         ...$fallback,
                         'declared_strategy' => $compose !== null ? 'compose' : 'dockerfile',
-                        'declared_build_failure' => self::failureSummary($e->getMessage()),
+                        ...$failure,
                     ];
                 }
             }
@@ -175,12 +181,15 @@ final class StackLauncher
                         $e,
                     );
                 }
-                if (!isset($fallback['declared_strategy'], $fallback['declared_build_failure'])) {
+                $declaredFailure = $fallback['declared_build_failure']
+                    ?? $fallback['declared_launch_failure']
+                    ?? null;
+                if (!isset($fallback['declared_strategy']) || $declaredFailure === null) {
                     throw $e;
                 }
                 throw new RuntimeException(
-                    'operational-failure: the declared ' . $fallback['declared_strategy'] . ' stack failed to build ('
-                    . $fallback['declared_build_failure'] . ') and the generated PHP stack failed too: '
+                    'operational-failure: the declared ' . $fallback['declared_strategy'] . ' stack failed ('
+                    . $declaredFailure . ') and the generated PHP stack failed too: '
                     . $e->getMessage(),
                     0,
                     $e,
@@ -353,18 +362,19 @@ final class StackLauncher
         $image = 'psalm-online-project:' . $suffix;
         $name = 'psalm-online-project-' . $suffix;
         $this->built(['docker', 'build', '--tag', $image, '--file', $dockerfile, $context], $root);
-        $port = $this->imagePort($image, $dockerfile, $root);
         $cleanup = [
             ['docker', 'rm', '-f', $name],
-            ['docker', 'image', 'rm', '-f', $image],
+            ['docker', 'image', 'rm', '-f', '--no-prune', $image],
             ...$cleanup,
         ];
+        $port = $this->imagePort($image, $dockerfile, $root);
         $this->checked(
             self::dockerRun($name, $network, $proofDirectory, $image, $port),
             $root,
             $this->launchTimeout,
         );
         $published = $this->containerPort($name, $port, $root);
+        $this->requireStableContainer($name, $root);
 
         return new RunningStack(
             $this->processRunner,
@@ -414,7 +424,7 @@ final class StackLauncher
         );
         $cleanup = [
             ['docker', 'rm', '-f', $name],
-            ['docker', 'image', 'rm', '-f', $image],
+            ['docker', 'image', 'rm', '-f', '--no-prune', $image],
             ...$cleanup,
         ];
         $this->checked(
@@ -423,6 +433,7 @@ final class StackLauncher
             $this->launchTimeout,
         );
         $published = $this->containerPort($name, 8080, $root);
+        $this->requireStableContainer($name, $root);
 
         return new RunningStack(
             $this->processRunner,
@@ -503,7 +514,7 @@ final class StackLauncher
             if ($result->exitCode === 0 && $published !== null) {
                 return $published;
             }
-            usleep(50_000);
+            delay(0.05);
         } while (microtime(true) < $deadline);
 
         $logs = $this->processRunner->run(['docker', 'logs', $name], $root, $this->launchTimeout);
@@ -527,9 +538,28 @@ final class StackLauncher
             if ($result->exitCode === 0 && $published !== null) {
                 return $published;
             }
-            usleep(50_000);
+            delay(0.05);
         } while (microtime(true) < $deadline);
         throw new RuntimeException('operational-failure: Compose did not publish the application port');
+    }
+
+    private function requireStableContainer(string $name, string $root): void
+    {
+        delay(0.1);
+        $state = $this->processRunner->run(
+            ['docker', 'inspect', '--format', '{{.State.Running}} {{.State.ExitCode}}', $name],
+            $root,
+            $this->launchTimeout,
+        );
+        if ($state->exitCode === 0 && str_starts_with(trim($state->stdout), 'true ')) {
+            return;
+        }
+
+        $logs = $this->processRunner->run(['docker', 'logs', $name], $root, $this->launchTimeout);
+        throw new RuntimeException(
+            'operational-failure: Docker application container stopped during startup: '
+            . trim($logs->stderr . "\n" . $logs->stdout),
+        );
     }
 
     /** @psalm-pure */

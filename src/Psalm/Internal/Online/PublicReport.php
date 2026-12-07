@@ -91,7 +91,10 @@ final class PublicReport
             unset($verification['reason']);
         }
         if (is_array($verification['stack'] ?? null)) {
-            unset($verification['stack']['declared_build_failure']);
+            unset(
+                $verification['stack']['declared_build_failure'],
+                $verification['stack']['declared_launch_failure'],
+            );
         }
         if (is_array($verification['reflection'] ?? null)) {
             unset(
