@@ -90,6 +90,8 @@ vendor/bin/psalm --no-progress --output-format=compact src/Foo.php src/Bar.php
   For a discovery window that can exceed GitHub Search's 1,000-result cap, partition it with
   `--discovery-slices=N` and set `--limit` to at least `N`. Proven exploit/fix recipes persist below `--out` and
   prioritize matching findings in later runs; failed attempts are not learned.
+  Observe a live pass with `bin/psalm-online-dashboard --watch RUN_DIRECTORY`; the TUI reads durable events and can
+  be closed without stopping the run.
 - After changing `psalm.xml`, stubs or `composer.json`, add `--no-cache` once.
 - Other output formats (`count`, `json-summary`, `by-issue-level`), cache and threads, `--stats`,
   `--show-info`, `--find-references-to`: [references/cli.md](references/cli.md).

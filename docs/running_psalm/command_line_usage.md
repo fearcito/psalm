@@ -61,6 +61,7 @@ original and reproduces the attack again. The source repository is never modifie
 ./vendor/bin/psalm online --since=72h --limit=1000 --run-minutes=60 --run-drain-minutes=45
 ./vendor/bin/psalm online --since=168h --discovery-slices=168 --limit=20000
 ./vendor/bin/psalm online --parallel-deterministic=10 --parallel-sonnet=2 --parallel-docker=12
+./bin/psalm-online-dashboard --watch ./runs/psalm-online/runs/RUN_ID
 ```
 
 With no `--repo` or `--repos-file`, discovery selects recently updated public PHP repositories through the
@@ -71,6 +72,11 @@ progress goes to stderr. The private run directory contains copied checkouts, pr
 process logs, full `run.json`, append-only `events.ndjson`, and the atomically replaced `run.partial.json`.
 `--static-only` emits the same schema without executing repository code, for disposable scanners that do not have
 an isolated Docker daemon.
+
+`psalm-online-dashboard --watch` renders the structured events of a running or completed pass as a live terminal
+dashboard. It shows discovery and repository progress, lane and Docker capacity, verified exploits, proven fixes,
+failure and timeout counts, yields, the current bottleneck, and recent activity. Closing the dashboard does not stop
+the research process.
 
 For a local repository selected by path, Psalm can run the application with its Compose file or Dockerfile. Remote
 and discovered repositories cannot supply Compose privileges, host mounts, namespaces, devices, or capabilities;

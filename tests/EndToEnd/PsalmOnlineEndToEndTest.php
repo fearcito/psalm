@@ -199,6 +199,50 @@ SH;
         }
     }
 
+    public function testOnlineDashboardRendersStructuredRunEvents(): void
+    {
+        $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnlineDashboard-' . bin2hex(random_bytes(8));
+        $filesystem = new Filesystem();
+        $filesystem->mkdir($workspace);
+        $events = [
+            ['event' => 'run.started', 'run_id' => 'online-test', 'recorded_at' => '2026-12-07T18:00:00Z'],
+            ['event' => 'discovery.finished', 'target_count' => 100],
+            ['event' => 'repository.admitted', 'repository' => 'acme/app', 'lane' => 'deterministic'],
+            ['event' => 'repository.scan.finished', 'repository' => 'acme/app', 'finding_count' => 2],
+            [
+                'event' => 'run.progress_summary',
+                'repositories_completed' => 1,
+                'repositories_total' => 100,
+                'repositories_active' => 1,
+                'findings' => 2,
+                'exploits' => 1,
+                'proven_fixes' => 1,
+                'failures' => 0,
+            ],
+        ];
+        file_put_contents(
+            $workspace . '/events.ndjson',
+            implode("\n", array_map(static fn(array $event): string => json_encode($event, JSON_THROW_ON_ERROR), $events))
+                . "\n",
+        );
+
+        try {
+            $result = (new ProcessRunner())->run(
+                [PHP_BINARY, dirname(__DIR__, 2) . '/bin/psalm-online-dashboard', '--once', $workspace],
+                dirname(__DIR__, 2),
+                10,
+            );
+            self::assertSame(0, $result->exitCode, $result->stderr);
+            self::assertStringContainsString('PSALM ONLINE', $result->stdout);
+            self::assertStringContainsString('Static findings 2', $result->stdout);
+            self::assertStringContainsString('Exploits 1', $result->stdout);
+            self::assertStringContainsString('Proven fixes 1', $result->stdout);
+            self::assertStringContainsString('Where to improve', $result->stdout);
+        } finally {
+            $filesystem->remove($workspace);
+        }
+    }
+
     public function testOnlineEvolutionPromotesOnlyRuntimeProvenRecipesAcrossRuns(): void
     {
         $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnlineEvolution-' . bin2hex(random_bytes(8));
