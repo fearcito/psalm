@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Psalm\Internal\Mcp;
 
+use Amp\Cancellation;
 use Amp\Process\Process;
 
 use function array_replace;
@@ -48,11 +49,13 @@ final class ProcessGroup
         array $command,
         ?string $directory = null,
         array $environment = [],
+        ?Cancellation $cancellation = null,
     ): Process {
         return Process::start(
             $command,
             $directory,
             array_replace([...getenv(), self::ENV => '1'], $environment),
+            cancellation: $cancellation,
         );
     }
 

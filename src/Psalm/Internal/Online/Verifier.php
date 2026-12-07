@@ -338,6 +338,10 @@ final class Verifier
     private function requestTarget(RunningStack $stack, string $entrypoint, string $probe, array $input): array
     {
         $method = ($input['method'] ?? $input['superglobal'] ?? 'GET') === 'POST' ? 'POST' : 'GET';
+        if (is_string($input['request_path'] ?? null) && str_starts_with($input['request_path'], '/')) {
+            $requestedPath = $input['request_path'];
+            return [$method, $requestedPath, 'repository-path'];
+        }
         $path = $this->servedPath($stack->port, $entrypoint, $probe);
         $routeResolution = 'probe';
         if ($path === null) {

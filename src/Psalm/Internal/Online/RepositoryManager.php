@@ -17,6 +17,7 @@ use function Amp\delay;
 use function array_filter;
 use function array_map;
 use function array_slice;
+use function array_unique;
 use function array_values;
 use function assert;
 use function basename;
@@ -89,7 +90,7 @@ final class RepositoryManager
         }
 
         return array_slice(
-            array_values(array_filter($targets, static fn(string $value): bool => $value !== '')),
+            array_values(array_unique(array_filter($targets, static fn(string $value): bool => $value !== ''))),
             0,
             $options->limit,
         );
@@ -175,7 +176,7 @@ final class RepositoryManager
                     'GET',
                     'search/repositories',
                     '-f',
-                    'q=language:PHP pushed:>=' . $cutoff . ' fork:false archived:false',
+                    'q=language:PHP is:public pushed:>=' . $cutoff . ' fork:false archived:false',
                     '-f',
                     'sort=updated',
                     '-f',

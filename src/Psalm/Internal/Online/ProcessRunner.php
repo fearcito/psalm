@@ -6,6 +6,7 @@ namespace Psalm\Internal\Online;
 
 use Amp\ByteStream\ReadableStream;
 use Amp\CancelledException;
+use Amp\DeferredCancellation;
 use Amp\Process\ProcessException;
 use Amp\TimeoutCancellation;
 use Psalm\Internal\Mcp\ProcessGroup;
@@ -25,6 +26,7 @@ use function hrtime;
 use function implode;
 use function is_resource;
 use function strlen;
+use function spl_object_id;
 use function substr;
 
 /** @internal */
@@ -32,10 +34,16 @@ final class ProcessRunner
 {
     private const MAX_CAPTURE_BYTES = 4_000_000;
 
+    /** @var array<int, ManagedProcess> */
+    private array $active = [];
+    private ?int $interruptedSignal = null;
+    private readonly DeferredCancellation $interruptCancellation;
+
     public function __construct(
         private readonly ?RunWindow $runWindow = null,
         private readonly ?RunRecorder $recorder = null,
     ) {
+        $this->interruptCancellation = new DeferredCancellation();
     }
 
     /**
@@ -48,7 +56,11 @@ final class ProcessRunner
         int $timeout,
         array $environment = [],
         bool $ignoreRunDeadline = false,
+        ?string $input = null,
     ): ProcessResult {
+        if ($this->interruptedSignal !== null && !$ignoreRunDeadline) {
+            throw new RunInterrupted($this->interruptedSignal);
+        }
         $effectiveTimeout = $ignoreRunDeadline || $this->runWindow === null
             ? $timeout
             : $this->runWindow->limitTimeout($timeout);
@@ -67,12 +79,15 @@ final class ProcessRunner
                 $capture['stderr'] ?? null,
                 $capture['stdout_log'] ?? null,
                 $capture['stderr_log'] ?? null,
+                $input,
+                $ignoreRunDeadline,
             );
+            $processId = spl_object_id($running);
         } catch (Throwable $e) {
             if ($capture !== null) {
                 $this->recorder?->finishProcess($capture['id'], [
-                    'outcome' => 'start-failed',
-                    'reason_code' => 'process/start-failed',
+                    'outcome' => $e instanceof RunInterrupted ? 'interrupted' : 'start-failed',
+                    'reason_code' => $e instanceof RunInterrupted ? 'run/signal' : 'process/start-failed',
                     'error_class' => $e::class,
                 ]);
             }
@@ -80,29 +95,31 @@ final class ProcessRunner
         }
 
         try {
-            $result = $running->join(new TimeoutCancellation($effectiveTimeout));
-            if ($capture !== null) {
-                $this->recorder?->finishProcess($capture['id'], self::resultMetadata($result));
+            try {
+                $result = $running->join(new TimeoutCancellation($effectiveTimeout));
+                if ($capture !== null) {
+                    $this->recorder?->finishProcess($capture['id'], self::resultMetadata($result));
+                }
+                return $result;
+            } catch (CancelledException $e) {
+                $deadlineReached = !$ignoreRunDeadline && $this->runWindow?->expired() === true;
+                if ($capture !== null) {
+                    $this->recorder?->finishProcess($capture['id'], [
+                        'outcome' => $deadlineReached ? 'deadline-reached' : 'timed-out',
+                        'reason_code' => $deadlineReached ? 'run/deadline-reached' : 'process/timeout',
+                    ]);
+                }
+                if ($deadlineReached) {
+                    throw new RunDeadlineReached(
+                        'The psalm online run deadline was reached while running: ' . implode(' ', $command),
+                        0,
+                        $e,
+                    );
+                }
+                throw new RuntimeException('Command timed out: ' . implode(' ', $command), 0, $e);
             }
-            return $result;
-        } catch (CancelledException $e) {
-            $deadlineReached = !$ignoreRunDeadline && $this->runWindow?->expired() === true;
-            if ($capture !== null) {
-                $this->recorder?->finishProcess($capture['id'], [
-                    'outcome' => $deadlineReached ? 'deadline-reached' : 'timed-out',
-                    'reason_code' => $deadlineReached ? 'run/deadline-reached' : 'process/timeout',
-                ]);
-            }
-            if ($deadlineReached) {
-                throw new RunDeadlineReached(
-                    'The psalm online run deadline was reached while running: ' . implode(' ', $command),
-                    0,
-                    $e,
-                );
-            }
-            throw new RuntimeException('Command timed out: ' . implode(' ', $command), 0, $e);
         } catch (Throwable $e) {
-            if ($capture !== null) {
+            if ($capture !== null && !($e->getPrevious() instanceof CancelledException)) {
                 if ($e instanceof RunInterrupted) {
                     try {
                         $running->stop();
@@ -121,6 +138,22 @@ final class ProcessRunner
                 }
             }
             throw $e;
+        } finally {
+            unset($this->active[$processId]);
+        }
+    }
+
+    public function stopAll(?int $signal = null): void
+    {
+        if ($signal !== null) {
+            $this->interruptedSignal = $signal;
+            $this->interruptCancellation->cancel(new RunInterrupted($signal));
+        }
+        foreach ($this->active as $process) {
+            try {
+                $process->stop();
+            } catch (Throwable) {
+            }
         }
     }
 
@@ -136,21 +169,71 @@ final class ProcessRunner
         ?string $stderrPath = null,
         ?string $stdoutLog = null,
         ?string $stderrLog = null,
+        ?string $input = null,
+        bool $allowAfterInterrupt = false,
     ): ManagedProcess {
+        if ($this->interruptedSignal !== null && !$allowAfterInterrupt) {
+            throw new RunInterrupted($this->interruptedSignal);
+        }
+        $process = null;
+        $processId = null;
         try {
-            $process = ProcessGroup::start($command, $directory, $environment);
-        } catch (ProcessException $e) {
-            throw new RuntimeException('Could not start ' . implode(' ', $command) . ': ' . $e->getMessage(), 0, $e);
+            try {
+                $process = ProcessGroup::start(
+                    $command,
+                    $directory,
+                    $environment,
+                    $allowAfterInterrupt ? null : $this->interruptCancellation->getCancellation(),
+                );
+            } catch (ProcessException $e) {
+                throw new RuntimeException(
+                    'Could not start ' . implode(' ', $command) . ': ' . $e->getMessage(),
+                    0,
+                    $e,
+                );
+            } catch (CancelledException $e) {
+                $previous = $e->getPrevious();
+                if ($previous instanceof RunInterrupted) {
+                    throw $previous;
+                }
+                throw $e;
+            }
+
+            $managed = new ManagedProcess(
+                $process,
+                async(self::capture(...), $process->getStdout(), $stdoutPath, $stdoutLog),
+                async(self::capture(...), $process->getStderr(), $stderrPath, $stderrLog),
+                hrtime(true),
+            );
+            $processId = spl_object_id($managed);
+            $this->active[$processId] = $managed;
+        } catch (Throwable $e) {
+            if ($processId !== null) {
+                unset($this->active[$processId]);
+            }
+            if ($process !== null) {
+                try {
+                    ProcessGroup::kill($process);
+                } catch (Throwable) {
+                }
+            }
+            throw $e;
+        }
+        try {
+            if ($input !== null) {
+                $process->getStdin()->write($input);
+            }
+            $process->getStdin()->close();
+        } catch (Throwable $e) {
+            try {
+                $managed->stop();
+            } catch (Throwable) {
+            }
+            unset($this->active[$processId]);
+            throw $e;
         }
 
-        $process->getStdin()->close();
-
-        return new ManagedProcess(
-            $process,
-            async(self::capture(...), $process->getStdout(), $stdoutPath, $stdoutLog),
-            async(self::capture(...), $process->getStderr(), $stderrPath, $stderrLog),
-            hrtime(true),
-        );
+        return $managed;
     }
 
     private static function capture(ReadableStream $stream, ?string $path, ?string $portablePath): ProcessOutput

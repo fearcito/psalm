@@ -31,6 +31,14 @@ final class Options
         public readonly int $scanTimeout,
         public readonly int $buildTimeout,
         public readonly int $verifyTimeout,
+        public readonly int $staticParallel,
+        public readonly int $parallelDeterministic,
+        public readonly int $parallelSonnet,
+        public readonly int $parallelDocker,
+        public readonly int $maxCheckouts,
+        public readonly string $sonnetModel,
+        public readonly int $sonnetTimeout,
+        public readonly bool $sonnetExplicitTargets,
         public readonly ?int $runMinutes,
         public readonly int $runDrainMinutes,
         public readonly bool $staticOnly,
@@ -53,23 +61,7 @@ final class Options
             array_shift($arguments);
         }
 
-        $repositories = [];
-        $repositories_file = null;
-        $since = '24h';
-        $limit = 20;
-        $output = null;
-        $scan_timeout = 300;
-        $build_timeout = 600;
-        $verify_timeout = 30;
-        $run_minutes = null;
-        $run_drain_minutes = 15;
-        $static_only = false;
-        $fix = true;
-        $satori_sync = false;
-        $satori_cli = 'satori-v2';
-        $satori_profile = null;
-        $progress = true;
-        $help = false;
+        $state = new OnlineOptionsState();
 
         while ($arguments !== []) {
             $argument = array_shift($arguments);
@@ -77,113 +69,240 @@ final class Options
             $name = $split[0];
             $inline = $split[1];
 
-            switch ($name) {
-                case '--repo':
-                    $repositories[] = self::value($name, $inline, $arguments);
-                    break;
-
-                case '--repos-file':
-                    $repositories_file = self::value($name, $inline, $arguments);
-                    break;
-
-                case '--since':
-                    $since = self::value($name, $inline, $arguments);
-                    break;
-
-                case '--limit':
-                    $limit = self::positiveInteger($name, self::value($name, $inline, $arguments));
-                    break;
-
-                case '--out':
-                    $output = self::value($name, $inline, $arguments);
-                    break;
-
-                case '--scan-timeout':
-                    $scan_timeout = self::positiveInteger($name, self::value($name, $inline, $arguments));
-                    break;
-
-                case '--verify-timeout':
-                    $verify_timeout = self::positiveInteger($name, self::value($name, $inline, $arguments));
-                    break;
-
-                case '--build-timeout':
-                    $build_timeout = self::positiveInteger($name, self::value($name, $inline, $arguments));
-                    break;
-
-                case '--run-minutes':
-                    $run_minutes = self::positiveInteger($name, self::value($name, $inline, $arguments));
-                    break;
-
-                case '--run-drain-minutes':
-                    $run_drain_minutes = self::positiveInteger($name, self::value($name, $inline, $arguments));
-                    break;
-
-                case '--no-fix':
-                    $fix = false;
-                    break;
-
-                case '--static-only':
-                    $static_only = true;
-                    $fix = false;
-                    break;
-
-                case '--satori-sync':
-                    $satori_sync = true;
-                    break;
-
-                case '--satori-cli':
-                    $satori_cli = self::value($name, $inline, $arguments);
-                    break;
-
-                case '--satori-profile':
-                    $satori_profile = self::value($name, $inline, $arguments);
-                    break;
-
-                case '--no-progress':
-                    $progress = false;
-                    break;
-
-                case '-h':
-                case '--help':
-                    $help = true;
-                    break;
-
-                default:
-                    throw new InvalidArgumentException('Unknown psalm online option: ' . $argument);
+            if (self::parseInputOption(
+                $name,
+                $inline,
+                $arguments,
+                $state,
+            ) || self::parseConcurrencyOption(
+                $name,
+                $inline,
+                $arguments,
+                $state,
+            ) || self::parseTimingOption(
+                $name,
+                $inline,
+                $arguments,
+                $state,
+            ) || self::parseFlagOption(
+                $name,
+                $inline,
+                $arguments,
+                $state,
+            )) {
+                continue;
             }
+            throw new InvalidArgumentException('Unknown psalm online option: ' . $argument);
         }
 
-        if ($output === null) {
-            $cwd = getcwd();
-            if (!is_string($cwd)) {
-                throw new InvalidArgumentException('Could not determine the current directory');
-            }
-            $output = $cwd . '/runs/psalm-online';
-        }
-
-        if ($run_minutes !== null && $run_drain_minutes >= $run_minutes) {
-            throw new InvalidArgumentException('--run-drain-minutes must be smaller than --run-minutes');
-        }
+        $output = self::validatedOutput(
+            $state->output,
+            $state->runMinutes,
+            $state->runDrainMinutes,
+            $state->parallelDeterministic,
+            $state->parallelSonnet,
+            $state->parallelDocker,
+            $state->maxCheckouts,
+        );
 
         return new self(
-            $repositories,
-            $repositories_file,
-            $since,
-            max(1, $limit),
+            $state->repositories,
+            $state->repositoriesFile,
+            $state->since,
+            max(1, $state->limit),
             $output,
-            $scan_timeout,
-            $build_timeout,
-            $verify_timeout,
-            $run_minutes,
-            $run_drain_minutes,
-            $static_only,
-            $fix,
-            $satori_sync,
-            $satori_cli,
-            $satori_profile,
-            $progress,
-            $help,
+            $state->scanTimeout,
+            $state->buildTimeout,
+            $state->verifyTimeout,
+            $state->staticParallel,
+            $state->parallelDeterministic,
+            $state->parallelSonnet,
+            $state->parallelDocker,
+            $state->maxCheckouts,
+            $state->sonnetModel,
+            $state->sonnetTimeout,
+            $state->sonnetExplicitTargets,
+            $state->runMinutes,
+            $state->runDrainMinutes,
+            $state->staticOnly,
+            $state->fix,
+            $state->satoriSync,
+            $state->satoriCli,
+            $state->satoriProfile,
+            $state->progress,
+            $state->help,
         );
+    }
+
+    private static function validatedOutput(
+        ?string $output,
+        ?int $runMinutes,
+        int $runDrainMinutes,
+        int $parallelDeterministic,
+        int $parallelSonnet,
+        int $parallelDocker,
+        int $maxCheckouts,
+    ): string {
+        if ($runMinutes !== null && $runDrainMinutes >= $runMinutes) {
+            throw new InvalidArgumentException('--run-drain-minutes must be smaller than --run-minutes');
+        }
+        if ($parallelDeterministic + $parallelSonnet > $parallelDocker) {
+            throw new InvalidArgumentException(
+                '--parallel-deterministic plus --parallel-sonnet must not exceed --parallel-docker',
+            );
+        }
+        if ($maxCheckouts < $parallelDocker) {
+            throw new InvalidArgumentException('--max-checkouts must be at least --parallel-docker');
+        }
+        if ($output !== null) {
+            return $output;
+        }
+        $cwd = getcwd();
+        if (!is_string($cwd)) {
+            throw new InvalidArgumentException('Could not determine the current directory');
+        }
+        return $cwd . '/runs/psalm-online';
+    }
+
+    /**
+     * @param list<string> $arguments
+     * @psalm-capabilities read-props|write-props|write-refs
+     */
+    private static function parseInputOption(
+        string $name,
+        ?string $inline,
+        array &$arguments,
+        OnlineOptionsState $state,
+    ): bool {
+        switch ($name) {
+            case '--repo':
+                $state->repositories[] = self::value($name, $inline, $arguments);
+                return true;
+            case '--repos-file':
+                $state->repositoriesFile = self::value($name, $inline, $arguments);
+                return true;
+            case '--since':
+                $state->since = self::value($name, $inline, $arguments);
+                return true;
+            case '--limit':
+                $state->limit = self::positiveInteger($name, self::value($name, $inline, $arguments));
+                return true;
+            case '--out':
+                $state->output = self::value($name, $inline, $arguments);
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /**
+     * @param list<string> $arguments
+     * @psalm-capabilities write-props|write-refs
+     */
+    private static function parseConcurrencyOption(
+        string $name,
+        ?string $inline,
+        array &$arguments,
+        OnlineOptionsState $state,
+    ): bool {
+        switch ($name) {
+            case '--static-parallel':
+                $state->staticParallel = self::positiveInteger($name, self::value($name, $inline, $arguments));
+                return true;
+            case '--parallel-deterministic':
+                $state->parallelDeterministic = self::positiveInteger($name, self::value($name, $inline, $arguments));
+                return true;
+            case '--parallel-sonnet':
+                $state->parallelSonnet = self::nonNegativeInteger($name, self::value($name, $inline, $arguments));
+                return true;
+            case '--parallel-docker':
+                $state->parallelDocker = self::positiveInteger($name, self::value($name, $inline, $arguments));
+                return true;
+            case '--max-checkouts':
+                $state->maxCheckouts = self::positiveInteger($name, self::value($name, $inline, $arguments));
+                return true;
+            case '--sonnet-model':
+                $state->sonnetModel = self::value($name, $inline, $arguments);
+                return true;
+            case '--sonnet-timeout':
+                $state->sonnetTimeout = self::positiveInteger($name, self::value($name, $inline, $arguments));
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /**
+     * @param list<string> $arguments
+     * @psalm-capabilities write-props|write-refs
+     */
+    private static function parseTimingOption(
+        string $name,
+        ?string $inline,
+        array &$arguments,
+        OnlineOptionsState $state,
+    ): bool {
+        switch ($name) {
+            case '--scan-timeout':
+                $state->scanTimeout = self::positiveInteger($name, self::value($name, $inline, $arguments));
+                return true;
+            case '--build-timeout':
+                $state->buildTimeout = self::positiveInteger($name, self::value($name, $inline, $arguments));
+                return true;
+            case '--verify-timeout':
+                $state->verifyTimeout = self::positiveInteger($name, self::value($name, $inline, $arguments));
+                return true;
+            case '--run-minutes':
+                $state->runMinutes = self::positiveInteger($name, self::value($name, $inline, $arguments));
+                return true;
+            case '--run-drain-minutes':
+                $state->runDrainMinutes = self::positiveInteger($name, self::value($name, $inline, $arguments));
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /**
+     * @param list<string> $arguments
+     * @psalm-capabilities write-props|write-refs
+     */
+    private static function parseFlagOption(
+        string $name,
+        ?string $inline,
+        array &$arguments,
+        OnlineOptionsState $state,
+    ): bool {
+        switch ($name) {
+            case '--no-fix':
+                $state->fix = false;
+                return true;
+            case '--static-only':
+                $state->staticOnly = true;
+                $state->fix = false;
+                return true;
+            case '--satori-sync':
+                $state->satoriSync = true;
+                return true;
+            case '--sonnet-explicit-targets':
+                $state->sonnetExplicitTargets = true;
+                return true;
+            case '--satori-cli':
+                $state->satoriCli = self::value($name, $inline, $arguments);
+                return true;
+            case '--satori-profile':
+                $state->satoriProfile = self::value($name, $inline, $arguments);
+                return true;
+            case '--no-progress':
+                $state->progress = false;
+                return true;
+            case '-h':
+            case '--help':
+                $state->help = true;
+                return true;
+            default:
+                return false;
+        }
     }
 
     /**
@@ -242,4 +361,45 @@ final class Options
 
         return (int) $value;
     }
+
+    /** @psalm-pure */
+    private static function nonNegativeInteger(string $name, string $value): int
+    {
+        if (!ctype_digit($value)) {
+            throw new InvalidArgumentException($name . ' requires a non-negative integer');
+        }
+
+        return (int) $value;
+    }
+}
+
+/** @internal */
+final class OnlineOptionsState
+{
+    /** @var list<string> */
+    public array $repositories = [];
+    public ?string $repositoriesFile = null;
+    public string $since = '24h';
+    public int $limit = 20;
+    public ?string $output = null;
+    public int $scanTimeout = 300;
+    public int $buildTimeout = 600;
+    public int $verifyTimeout = 30;
+    public int $staticParallel = 2;
+    public int $parallelDeterministic = 10;
+    public int $parallelSonnet = 2;
+    public int $parallelDocker = 12;
+    public int $maxCheckouts = 24;
+    public string $sonnetModel = 'claude-sonnet-5-5';
+    public int $sonnetTimeout = 120;
+    public bool $sonnetExplicitTargets = false;
+    public ?int $runMinutes = null;
+    public int $runDrainMinutes = 15;
+    public bool $staticOnly = false;
+    public bool $fix = true;
+    public bool $satoriSync = false;
+    public string $satoriCli = 'satori-v2';
+    public ?string $satoriProfile = null;
+    public bool $progress = true;
+    public bool $help = false;
 }

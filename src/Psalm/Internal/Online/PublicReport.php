@@ -59,10 +59,20 @@ final class PublicReport
      */
     private static function finding(array $finding): array
     {
-        unset($finding['input']);
+        unset($finding['input'], $finding['sonnet_input']);
         $verification = self::object($finding['verification'] ?? null);
         if ($verification !== null) {
             $finding['verification'] = self::verification($verification);
+        }
+        $attempts = self::object($finding['verification_attempts'] ?? null);
+        if ($attempts !== null) {
+            foreach (array_keys($attempts) as $strategy) {
+                $attempt = self::object($attempts[$strategy]);
+                if ($attempt !== null) {
+                    $attempts[$strategy] = self::verification($attempt);
+                }
+            }
+            $finding['verification_attempts'] = $attempts;
         }
         $fix = self::object($finding['fix'] ?? null);
         if ($fix !== null) {

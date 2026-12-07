@@ -59,6 +59,7 @@ original and reproduces the attack again. The source repository is never modifie
 ./vendor/bin/psalm online --since=72h --limit=20
 ./vendor/bin/psalm online --since=1h --limit=100 --satori-sync
 ./vendor/bin/psalm online --since=72h --limit=1000 --run-minutes=60 --run-drain-minutes=45
+./vendor/bin/psalm online --parallel-deterministic=10 --parallel-sonnet=2 --parallel-docker=12
 ```
 
 With no `--repo` or `--repos-file`, discovery selects recently updated public PHP repositories through the
@@ -80,9 +81,17 @@ execution (`TaintedCallable`), local file inclusion (`TaintedInclude`), and SSRF
 only for findings that have both a reproduced exploit and a proven fix; synchronization is idempotent for a
 repository, revision, evidence fingerprint, and patch. Use `psalm online --help` for all options.
 
+Online runs up to two one-thread static scans concurrently by default, then assigns repositories stably to ten
+deterministic verification lanes and two Sonnet-assisted lanes under a shared twelve-session Docker ceiling. Sonnet
+can only rank findings and propose a bounded GET/POST request shape; Psalm still generates every payload and accepts
+only its own sink marker, effect oracle, and negative control. `--static-parallel`, `--parallel-deterministic`,
+`--parallel-sonnet`, `--parallel-docker`, and `--max-checkouts` set the ceilings. Set `--parallel-sonnet=0` to disable
+model-assisted ranking. Sonnet is enabled by default only for public discovery; explicitly supplied repositories stay
+deterministic unless `--sonnet-explicit-targets` opts in to sending their bounded source excerpts to the model.
+
 For a bounded production pass, `--run-minutes` includes the drain window. Psalm stops admitting repositories when
-`--run-drain-minutes` remain, lets the current repository's scan and proof sandwich finish, and caps child processes at
-the hard deadline. The final JSON records repositories that were not admitted.
+`--run-drain-minutes` remain, lets admitted repositories finish, and caps child processes at the hard deadline. The
+final JSON records repositories that were not admitted.
 The terminal status is `completed`, `completed-with-errors`, `deadline-reached`, `interrupted`, or `failed`. Only
 `completed` exits with status `0`; this prevents an incomplete empty report from being imported as a clean scan.
 

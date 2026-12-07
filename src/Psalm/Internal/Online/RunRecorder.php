@@ -101,6 +101,9 @@ final class RunRecorder
     /** @param array<string, mixed> $document */
     public function checkpoint(array $document): void
     {
+        if ($this->finished) {
+            return;
+        }
         $this->latestCheckpoint = $document;
         $this->writeJsonAtomic('run.partial.json', $document);
     }
@@ -222,7 +225,7 @@ final class RunRecorder
         return $this->recordedDiagnostics;
     }
 
-    /** @param Closure(): void $onInterrupted */
+    /** @param Closure(int): void $onInterrupted */
     public function installFailureHandlers(Closure $onInterrupted): void
     {
         register_shutdown_function(function (): void {
@@ -268,7 +271,7 @@ final class RunRecorder
                 $checkpoint['outcome_reason_code'] = 'run/signal';
                 $this->checkpoint($checkpoint);
                 $this->finished = true;
-                $onInterrupted();
+                $onInterrupted($received);
                 throw new RunInterrupted($received);
             });
         }

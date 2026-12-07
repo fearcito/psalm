@@ -102,6 +102,7 @@ final class Scanner
                     '--no-cache',
                     '--no-progress',
                     '--no-suggestions',
+                    '--threads=1',
                     '--security-analysis',
                     '--output-format=count',
                     '--report=' . $report,

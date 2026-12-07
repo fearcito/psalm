@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Psalm\Internal\Cli;
 
+use Amp\Future;
+use Amp\Sync\LocalSemaphore;
 use Closure;
 use InvalidArgumentException;
 use Psalm\Internal\CliUtils;
@@ -19,6 +21,7 @@ use Psalm\Internal\Online\RunRecorder;
 use Psalm\Internal\Online\RunWindow;
 use Psalm\Internal\Online\SatoriSynchronizer;
 use Psalm\Internal\Online\Scanner;
+use Psalm\Internal\Online\SonnetPlanner;
 use Psalm\Internal\Online\StackLauncher;
 use Psalm\Internal\Online\Verifier;
 use RuntimeException;
@@ -31,6 +34,8 @@ use function array_filter;
 use function array_map;
 use function array_slice;
 use function array_values;
+use function Amp\async;
+use function Amp\Future\awaitAll;
 use function basename;
 use function bin2hex;
 use function chmod;
@@ -47,6 +52,7 @@ use function is_array;
 use function is_file;
 use function is_string;
 use function json_encode;
+use function ksort;
 use function microtime;
 use function preg_match;
 use function random_bytes;
@@ -109,12 +115,13 @@ final class Online
             chmod($runDirectory, 0700);
 
             $recorder = new RunRecorder($runDirectory);
-            $recorder->installFailureHandlers(static function (): void {
-            });
             $runWindow = $options->runMinutes === null
                 ? null
                 : RunWindow::fromMinutes($options->runMinutes, $options->runDrainMinutes);
             $processRunner = new ProcessRunner($runWindow, $recorder);
+            $recorder->installFailureHandlers(static function (int $signal) use ($processRunner): void {
+                $processRunner->stopAll($signal);
+            });
             $run = [
                 'id' => basename($runDirectory),
                 'started_at' => gmdate('Y-m-d\TH:i:s\Z'),
@@ -266,97 +273,72 @@ final class Online
         ?RunWindow $runWindow,
         array $run,
     ): array {
-        /** @var list<array<string, mixed>> $findings */
-        $findings = [];
-        /** @var list<array<string, mixed>> $repositoryErrors */
-        $repositoryErrors = [];
-        /** @var list<array<string, mixed>> $repositoryRuns */
-        $repositoryRuns = [];
+        /** @var array<int, array{
+         *     repository_run: array<string, mixed>,
+         *     findings: list<array<string, mixed>>,
+         *     repository_errors: list<array<string, mixed>>,
+         *     deadline_reached: bool
+         * }> $completed
+         */
+        $completed = [];
+        /** @var array<int, array{
+         *     repository_run: array<string, mixed>,
+         *     findings: list<array<string, mixed>>,
+         *     repository_errors: list<array<string, mixed>>
+         * }> $activeStates
+         */
+        $activeStates = [];
+        /** @var array<int, Future<array{
+         *     repository_run: array<string, mixed>,
+         *     findings: list<array<string, mixed>>,
+         *     repository_errors: list<array<string, mixed>>,
+         *     deadline_reached: bool
+         * }>> $active
+         */
+        $active = [];
         $attemptedTargets = [];
         $deadlineReached = false;
+        $drainingReported = false;
+        $next = 0;
+        $sonnetQueued = 0;
+        $sonnetEnabled = $options->parallelSonnet > 0
+            && ($options->sonnetExplicitTargets
+                || ($options->repositories === [] && $options->repositoriesFile === null));
+        $staticSlots = new LocalSemaphore(max(1, $options->staticParallel));
+        $deterministicSlots = new LocalSemaphore(max(1, $options->parallelDeterministic));
+        $sonnetSlots = $sonnetEnabled ? new LocalSemaphore(max(1, $options->parallelSonnet)) : null;
+        $dockerSlots = new LocalSemaphore(max(1, $options->parallelDocker));
+        $sonnetPlanner = $sonnetEnabled
+            ? new SonnetPlanner($processRunner, $options->sonnetModel, $options->sonnetTimeout, $recorder)
+            : null;
 
         $recorder->event('discovery.finished', ['target_count' => count($targets)]);
-        self::checkpoint(
+        $checkpoint = static function () use (
+            &$activeStates,
+            &$completed,
+            &$attemptedTargets,
+            $targets,
             $recorder,
             $runDirectory,
-            $attemptedTargets,
-            $targets,
-            $findings,
-            $repositoryErrors,
-            $repositoryRuns,
-            $recorder->diagnostics(),
             $runWindow,
             $run,
-        );
-
-        foreach ($targets as $target) {
-            if ($runWindow?->expired()) {
-                $deadlineReached = true;
-                $recorder->event('run.deadline_reached', ['reason_code' => 'run/deadline-reached']);
-                self::progress($options, 'run deadline reached');
-                break;
+        ): void {
+            $states = $completed;
+            foreach ($activeStates as $index => $state) {
+                $states[$index] = [
+                    ...$state,
+                    'deadline_reached' => false,
+                ];
             }
-            if ($runWindow?->admissionClosed()) {
-                $recorder->event('run.draining', ['remaining_seconds' => $runWindow->remainingSeconds()]);
-                self::progress(
-                    $options,
-                    'run draining; no new repositories will be admitted for the final '
-                        . $options->runDrainMinutes . ' minutes',
-                );
-                break;
+            ksort($states);
+            $findings = [];
+            $repositoryErrors = [];
+            $repositoryRuns = [];
+            foreach ($states as $state) {
+                $findings = [...$findings, ...$state['findings']];
+                $repositoryErrors = [...$repositoryErrors, ...$state['repository_errors']];
+                $repositoryRuns[] = $state['repository_run'];
             }
-
-            $attemptedTargets[] = $target;
-            /**
-             * @param array<string, mixed> $currentRepositoryRun
-             * @param list<array<string, mixed>> $currentFindings
-             * @param list<array<string, mixed>> $currentRepositoryErrors
-             */
-            $checkpoint = static function (
-                array $currentRepositoryRun,
-                array $currentFindings,
-                array $currentRepositoryErrors,
-            ) use (
-                $recorder,
-                $runDirectory,
-                $attemptedTargets,
-                $targets,
-                $findings,
-                $repositoryErrors,
-                $repositoryRuns,
-                $runWindow,
-                $run,
-            ): void {
-                self::checkpoint(
-                    $recorder,
-                    $runDirectory,
-                    $attemptedTargets,
-                    array_slice($targets, count($attemptedTargets)),
-                    [...$findings, ...$currentFindings],
-                    [...$repositoryErrors, ...$currentRepositoryErrors],
-                    [...$repositoryRuns, $currentRepositoryRun],
-                    $recorder->diagnostics(),
-                    $runWindow,
-                    $run,
-                );
-            };
-            $result = self::runRepository(
-                $target,
-                $checkouts,
-                $artifacts,
-                $repositoryManager,
-                $scanner,
-                $verifier,
-                $fixer,
-                $processRunner,
-                $options,
-                $recorder,
-                $checkpoint,
-            );
-            $repositoryRuns[] = $result['repository_run'];
-            $findings = [...$findings, ...$result['findings']];
-            $repositoryErrors = [...$repositoryErrors, ...$result['repository_errors']];
-            $deadlineReached = $result['deadline_reached'];
             self::checkpoint(
                 $recorder,
                 $runDirectory,
@@ -369,9 +351,168 @@ final class Online
                 $runWindow,
                 $run,
             );
-            if ($deadlineReached) {
-                break;
+        };
+        $checkpoint();
+
+        $launch = static function (int $index) use (
+            $targets,
+            &$attemptedTargets,
+            &$activeStates,
+            &$active,
+            &$sonnetQueued,
+            $checkouts,
+            $artifacts,
+            $repositoryManager,
+            $scanner,
+            $verifier,
+            $fixer,
+            $processRunner,
+            $options,
+            $recorder,
+            $checkpoint,
+            $staticSlots,
+            $deterministicSlots,
+            $sonnetSlots,
+            $dockerSlots,
+            $sonnetPlanner,
+            $sonnetEnabled,
+        ): void {
+            $target = $targets[$index];
+            $workers = $options->parallelDeterministic + ($sonnetEnabled ? $options->parallelSonnet : 0);
+            $lane = $sonnetEnabled && $index % $workers >= $options->parallelDeterministic
+                ? 'sonnet'
+                : 'deterministic';
+            if ($lane === 'sonnet' && $sonnetQueued >= 2 * $options->parallelSonnet) {
+                $lane = 'deterministic';
+                $recorder->event('repository.lane_overflow', [
+                    'repository' => $target,
+                    'from' => 'sonnet',
+                    'to' => 'deterministic',
+                ]);
             }
+            if ($lane === 'sonnet') {
+                $sonnetQueued++;
+            }
+            $attemptedTargets[] = $target;
+            $active[$index] = async(static function () use (
+                $index,
+                $target,
+                $lane,
+                &$activeStates,
+                &$sonnetQueued,
+                $checkouts,
+                $artifacts,
+                $repositoryManager,
+                $scanner,
+                $verifier,
+                $fixer,
+                $processRunner,
+                $options,
+                $recorder,
+                $checkpoint,
+                $staticSlots,
+                $deterministicSlots,
+                $sonnetSlots,
+                $dockerSlots,
+                $sonnetPlanner,
+            ): array {
+                /**
+                 * @param array<string, mixed> $repositoryRun
+                 * @param list<array<string, mixed>> $findings
+                 * @param list<array<string, mixed>> $repositoryErrors
+                 */
+                $repositoryCheckpoint = static function (
+                    array $repositoryRun,
+                    array $findings,
+                    array $repositoryErrors,
+                ) use (&$activeStates, $index, $checkpoint): void {
+                    $activeStates[$index] = [
+                        'repository_run' => $repositoryRun,
+                        'findings' => $findings,
+                        'repository_errors' => $repositoryErrors,
+                    ];
+                    $checkpoint();
+                };
+                try {
+                    return self::runRepository(
+                        $target,
+                        $checkouts,
+                        $artifacts,
+                        $repositoryManager,
+                        $scanner,
+                        $verifier,
+                        $fixer,
+                        $processRunner,
+                        $options,
+                        $recorder,
+                        $repositoryCheckpoint,
+                        $lane,
+                        $staticSlots,
+                        $deterministicSlots,
+                        $sonnetSlots,
+                        $dockerSlots,
+                        $sonnetPlanner,
+                    );
+                } finally {
+                    if ($lane === 'sonnet') {
+                        $sonnetQueued--;
+                    }
+                }
+            });
+        };
+
+        try {
+            while ($next < count($targets) || $active !== []) {
+                while ($next < count($targets) && count($active) < $options->maxCheckouts && !$deadlineReached) {
+                    if ($runWindow?->expired()) {
+                        $deadlineReached = true;
+                        $recorder->event('run.deadline_reached', ['reason_code' => 'run/deadline-reached']);
+                        self::progress($options, 'run deadline reached');
+                        break;
+                    }
+                    if ($runWindow?->admissionClosed()) {
+                        if (!$drainingReported) {
+                            $drainingReported = true;
+                            $recorder->event('run.draining', [
+                                'remaining_seconds' => $runWindow->remainingSeconds(),
+                            ]);
+                            self::progress(
+                                $options,
+                                'run draining; no new repositories will be admitted for the final '
+                                    . $options->runDrainMinutes . ' minutes',
+                            );
+                        }
+                        break;
+                    }
+                    $launch($next++);
+                }
+                if ($active === []) {
+                    break;
+                }
+                foreach (Future::iterate($active) as $index => $future) {
+                    $result = $future->await();
+                    unset($active[$index], $activeStates[$index]);
+                    $completed[$index] = $result;
+                    $deadlineReached = $deadlineReached || $result['deadline_reached'];
+                    $checkpoint();
+                    break;
+                }
+            }
+        } catch (RunInterrupted $e) {
+            $processRunner->stopAll($e->signal);
+            awaitAll($active);
+            $processRunner->stopAll($e->signal);
+            throw $e;
+        }
+
+        ksort($completed);
+        $findings = [];
+        $repositoryErrors = [];
+        $repositoryRuns = [];
+        foreach ($completed as $result) {
+            $findings = [...$findings, ...$result['findings']];
+            $repositoryErrors = [...$repositoryErrors, ...$result['repository_errors']];
+            $repositoryRuns[] = $result['repository_run'];
         }
 
         return [
@@ -408,6 +549,12 @@ final class Online
         Options $options,
         RunRecorder $recorder,
         Closure $checkpoint,
+        string $lane,
+        LocalSemaphore $staticSlots,
+        LocalSemaphore $deterministicSlots,
+        ?LocalSemaphore $sonnetSlots,
+        LocalSemaphore $dockerSlots,
+        ?SonnetPlanner $sonnetPlanner,
     ): array {
         $repositoryStarted = microtime(true);
         $localTarget = RepositoryManager::isLocalTarget($target);
@@ -418,6 +565,7 @@ final class Online
             'status' => 'running',
             'duration_ms' => null,
             'declared_compose_allowed' => $localTarget,
+            'lane' => $lane,
             'phases' => [],
             'diagnostic_ids' => [],
         ];
@@ -435,82 +583,75 @@ final class Online
         $recorder->event('repository.admitted', [
             'repository' => $target,
             'declared_compose_allowed' => $localTarget,
+            'lane' => $lane,
         ]);
         $checkpoint($repositoryRun, $findings, $repositoryErrors);
         self::progress($options, 'materializing ' . $target);
         try {
-            $recorder->event('repository.materialize.started', ['repository' => $target]);
-            $checkout = $repositoryManager->materialize($target, $checkouts, $options->outputDirectory);
-            $revision = $repositoryManager->revision($checkout);
-            $repositoryRun['revision'] = $revision;
-            $phases['materialize'] = self::successfulPhase($phaseStarted);
-            $repositoryRun['phases'] = $phases;
-            $recorder->event('repository.materialize.finished', [
-                'repository' => $target,
-                'outcome' => 'success',
-                'duration_ms' => self::elapsedMilliseconds($phaseStarted),
-                'revision' => $revision,
-            ]);
-            $checkpoint($repositoryRun, $findings, $repositoryErrors);
-            $recorder->progress(['repository' => $target, 'phase' => 'materialize', 'outcome' => 'success']);
+            $staticLock = $staticSlots->acquire();
+            try {
+                $recorder->event('repository.materialize.started', ['repository' => $target]);
+                $checkout = $repositoryManager->materialize($target, $checkouts, $options->outputDirectory);
+                $revision = $repositoryManager->revision($checkout);
+                $repositoryRun['revision'] = $revision;
+                $phases['materialize'] = self::successfulPhase($phaseStarted);
+                $repositoryRun['phases'] = $phases;
+                $recorder->event('repository.materialize.finished', [
+                    'repository' => $target,
+                    'outcome' => 'success',
+                    'duration_ms' => self::elapsedMilliseconds($phaseStarted),
+                    'revision' => $revision,
+                ]);
+                $checkpoint($repositoryRun, $findings, $repositoryErrors);
+                $recorder->progress(['repository' => $target, 'phase' => 'materialize', 'outcome' => 'success']);
 
-            self::progress($options, 'scanning ' . $target);
-            $phase = 'scan';
-            $phaseStarted = microtime(true);
-            $recorder->event('repository.scan.started', ['repository' => $target]);
-            $scannedFindings = $scanner->scan($checkout);
-            $phases['scan'] = self::successfulPhase($phaseStarted);
-            $repositoryRun['phases'] = $phases;
-            $recorder->event('repository.scan.finished', [
-                'repository' => $target,
-                'outcome' => 'success',
-                'duration_ms' => self::elapsedMilliseconds($phaseStarted),
-                'finding_count' => count($scannedFindings),
-            ]);
-            $checkpoint($repositoryRun, $findings, $repositoryErrors);
-            $recorder->progress([
-                'repository' => $target,
-                'phase' => 'scan',
-                'outcome' => 'success',
-                'finding_count' => count($scannedFindings),
-            ]);
+                self::progress($options, 'scanning ' . $target);
+                $phase = 'scan';
+                $phaseStarted = microtime(true);
+                $recorder->event('repository.scan.started', ['repository' => $target]);
+                $scannedFindings = $scanner->scan($checkout);
+                $phases['scan'] = self::successfulPhase($phaseStarted);
+                $repositoryRun['phases'] = $phases;
+                $recorder->event('repository.scan.finished', [
+                    'repository' => $target,
+                    'outcome' => 'success',
+                    'duration_ms' => self::elapsedMilliseconds($phaseStarted),
+                    'finding_count' => count($scannedFindings),
+                ]);
+                $checkpoint($repositoryRun, $findings, $repositoryErrors);
+                $recorder->progress([
+                    'repository' => $target,
+                    'phase' => 'scan',
+                    'outcome' => 'success',
+                    'finding_count' => count($scannedFindings),
+                ]);
+            } finally {
+                $staticLock->release();
+            }
 
             $phase = 'verify';
             $phaseStarted = microtime(true);
-            foreach ($scannedFindings as $finding) {
-                $fingerprint = is_string($finding['fingerprint'] ?? null) ? $finding['fingerprint'] : null;
-                $recorder->event('finding.started', [
-                    'repository' => $target,
-                    'finding' => $fingerprint,
-                    'family' => $finding['family'] ?? null,
-                ]);
-                $findings[] = self::processFinding(
-                    $target,
-                    $checkout,
-                    $artifacts,
-                    $finding,
-                    $revision,
-                    $verifier,
-                    $fixer,
-                    $processRunner,
-                    $options,
-                    $recorder,
-                    $localTarget,
-                );
-                $recorder->event('finding.persisted', [
-                    'repository' => $target,
-                    'finding' => $fingerprint,
-                ]);
-                if (count($findings) === 1 || count($findings) % 10 === 0) {
-                    $checkpoint($repositoryRun, $findings, $repositoryErrors);
-                }
-                $recorder->progress([
-                    'repository' => $target,
-                    'phase' => 'verify',
-                    'finding' => $fingerprint,
-                    'findings_persisted' => count($findings),
-                ]);
-            }
+            $findings = self::processFindings(
+                $target,
+                $checkout,
+                $artifacts,
+                $scannedFindings,
+                $revision,
+                $repositoryRun,
+                $repositoryErrors,
+                $verifier,
+                $fixer,
+                $processRunner,
+                $options,
+                $recorder,
+                $checkpoint,
+                $localTarget,
+                $lane,
+                $deterministicSlots,
+                $sonnetSlots,
+                $dockerSlots,
+                $sonnetPlanner,
+            );
             $phases['verify'] = self::successfulPhase($phaseStarted);
             $repositoryRun['phases'] = $phases;
             $repositoryRun['status'] = 'completed';
@@ -583,6 +724,99 @@ final class Online
     }
 
     /**
+     * @param list<array<string, mixed>> $scannedFindings
+     * @param array<string, mixed> $repositoryRun
+     * @param list<array<string, mixed>> $repositoryErrors
+     * @param Closure(
+     *     array<string, mixed>,
+     *     list<array<string, mixed>>,
+     *     list<array<string, mixed>>
+     * ): void $checkpoint
+     * @return list<array<string, mixed>>
+     */
+    private static function processFindings(
+        string $target,
+        string $checkout,
+        string $artifacts,
+        array $scannedFindings,
+        ?string $revision,
+        array $repositoryRun,
+        array $repositoryErrors,
+        Verifier $verifier,
+        Fixer $fixer,
+        ProcessRunner $processRunner,
+        Options $options,
+        RunRecorder $recorder,
+        Closure $checkpoint,
+        bool $localTarget,
+        string $lane,
+        LocalSemaphore $deterministicSlots,
+        ?LocalSemaphore $sonnetSlots,
+        LocalSemaphore $dockerSlots,
+        ?SonnetPlanner $sonnetPlanner,
+    ): array {
+        $findings = [];
+        $laneLock = null;
+        $dockerLock = null;
+        try {
+            if (!$options->staticOnly && $scannedFindings !== []) {
+                $laneLock = $lane === 'sonnet' && $sonnetSlots !== null
+                    ? $sonnetSlots->acquire()
+                    : $deterministicSlots->acquire();
+                if ($lane === 'sonnet' && $sonnetPlanner !== null) {
+                    $scannedFindings = $sonnetPlanner->plan(
+                        $target,
+                        $scannedFindings,
+                        $artifacts . DIRECTORY_SEPARATOR . 'sonnet-' . hash('sha256', $target) . '.json',
+                    );
+                }
+                $dockerLock = $dockerSlots->acquire();
+            }
+            foreach ($scannedFindings as $finding) {
+                $fingerprint = is_string($finding['fingerprint'] ?? null) ? $finding['fingerprint'] : null;
+                $recorder->event('finding.started', [
+                    'repository' => $target,
+                    'finding' => $fingerprint,
+                    'family' => $finding['family'] ?? null,
+                    'lane' => $lane,
+                ]);
+                $findings[] = self::processFinding(
+                    $target,
+                    $checkout,
+                    $artifacts,
+                    $finding,
+                    $revision,
+                    $verifier,
+                    $fixer,
+                    $processRunner,
+                    $options,
+                    $recorder,
+                    $localTarget,
+                );
+                $recorder->event('finding.persisted', [
+                    'repository' => $target,
+                    'finding' => $fingerprint,
+                    'lane' => $lane,
+                ]);
+                if (count($findings) === 1 || count($findings) % 10 === 0) {
+                    $checkpoint($repositoryRun, $findings, $repositoryErrors);
+                }
+                $recorder->progress([
+                    'repository' => $target,
+                    'phase' => 'verify',
+                    'finding' => $fingerprint,
+                    'findings_persisted' => count($findings),
+                    'lane' => $lane,
+                ]);
+            }
+        } finally {
+            $dockerLock?->release();
+            $laneLock?->release();
+        }
+        return $findings;
+    }
+
+    /**
      * @param array<string, mixed> $finding
      * @return array<string, mixed>
      */
@@ -604,7 +838,8 @@ final class Online
             $finding['revision'] = $revision;
         }
         $fingerprint = (string) ($finding['fingerprint'] ?? hash('sha256', $repository));
-        $findingArtifacts = $artifacts . DIRECTORY_SEPARATOR . $fingerprint;
+        $findingArtifacts = $artifacts . DIRECTORY_SEPARATOR . substr(hash('sha256', $repository), 0, 16)
+            . DIRECTORY_SEPARATOR . $fingerprint;
         RepositoryManager::makeDirectory($findingArtifacts);
 
         $file = null;
@@ -656,6 +891,44 @@ final class Online
                 'outcome' => $originalProof['exploited'] === true ? 'exploited' : 'not-reproduced',
                 'duration_ms' => self::elapsedMilliseconds($verificationStarted),
             ]);
+            $originalProof['strategy'] = 'deterministic';
+            if ($originalProof['exploited'] !== true && is_array($finding['sonnet_input'] ?? null)) {
+                $sonnetFinding = $finding;
+                $sonnetFinding['input'] = [
+                    ...(is_array($finding['input'] ?? null) ? $finding['input'] : []),
+                    ...$finding['sonnet_input'],
+                ];
+                $sonnetStarted = microtime(true);
+                $recorder->event('finding.sonnet_verification.started', [
+                    'repository' => $repository,
+                    'finding' => $fingerprint,
+                ]);
+                $sonnetProof = $verifier->verify(
+                    $sonnetFinding,
+                    $checkout,
+                    $findingArtifacts . '/sonnet',
+                    $allowDeclaredCompose,
+                );
+                $sonnetProof['strategy'] = 'sonnet';
+                $recorder->event('finding.sonnet_verification.finished', [
+                    'repository' => $repository,
+                    'finding' => $fingerprint,
+                    'outcome' => $sonnetProof['exploited'] === true ? 'exploited' : 'not-reproduced',
+                    'sink_reached' => $sonnetProof['attack_sink_reached'],
+                    'duration_ms' => self::elapsedMilliseconds($sonnetStarted),
+                ]);
+                $finding['verification_attempts'] = [
+                    'deterministic' => $originalProof,
+                    'sonnet' => $sonnetProof,
+                ];
+                if ($sonnetProof['exploited'] === true
+                    || ($sonnetProof['attack_sink_reached'] === true
+                        && $originalProof['attack_sink_reached'] !== true)
+                ) {
+                    $finding['input'] = $sonnetFinding['input'];
+                    $originalProof = $sonnetProof;
+                }
+            }
             $finding['verification'] = $originalProof;
             $finding['fix'] = [
                 'available' => false,
@@ -962,6 +1235,14 @@ final class Online
             'scan_timeout_seconds' => $options->scanTimeout,
             'build_timeout_seconds' => $options->buildTimeout,
             'verify_timeout_seconds' => $options->verifyTimeout,
+            'static_parallel' => $options->staticParallel,
+            'parallel_deterministic' => $options->parallelDeterministic,
+            'parallel_sonnet' => $options->parallelSonnet,
+            'parallel_docker' => $options->parallelDocker,
+            'max_checkouts' => $options->maxCheckouts,
+            'sonnet_model' => $options->sonnetModel,
+            'sonnet_timeout_seconds' => $options->sonnetTimeout,
+            'sonnet_explicit_targets' => $options->sonnetExplicitTargets,
             'run_minutes' => $options->runMinutes,
             'run_drain_minutes' => $options->runDrainMinutes,
             'static_only' => $options->staticOnly,
@@ -1040,6 +1321,14 @@ Options:
   --scan-timeout=SECONDS   Timeout for each static scan (default: 300)
   --build-timeout=SECONDS  Timeout for building the repository's real stack (default: 600)
   --verify-timeout=SECONDS Timeout for each runtime action (default: 30)
+  --static-parallel=N      Concurrent one-thread Psalm scans (default: 2)
+  --parallel-deterministic=N  Deterministic verification lanes (default: 10)
+  --parallel-sonnet=N      Sonnet-assisted verification lanes; 0 disables them (default: 2)
+  --parallel-docker=N      Shared verification-session ceiling (default: 12)
+  --max-checkouts=N        Admitted repositories in flight (default: 24)
+  --sonnet-model=MODEL     Claude model used only for ranking/request hints (default: claude-sonnet-5-5)
+  --sonnet-timeout=SECONDS Timeout for one ranking request (default: 120)
+  --sonnet-explicit-targets  Allow Sonnet to receive source from explicitly supplied targets
   --run-minutes=MINUTES    Bound the complete run to this many minutes
   --run-drain-minutes=MIN  Stop admitting repositories this long before the deadline (default: 15)
   --static-only            Emit the v1 security report without executing repository code

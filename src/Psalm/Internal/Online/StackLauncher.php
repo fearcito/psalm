@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Psalm\Internal\Online;
 
+use Amp\Sync\LocalMutex;
 use FilesystemIterator;
 use JsonException;
 use PhpToken;
@@ -75,11 +76,14 @@ use const T_TRAIT;
  */
 final class StackLauncher
 {
+    private readonly LocalMutex $runtimeImageMutex;
+
     public function __construct(
         private readonly ProcessRunner $processRunner,
         private readonly int $buildTimeout,
         private readonly int $launchTimeout,
     ) {
+        $this->runtimeImageMutex = new LocalMutex();
     }
 
     /** @param array<string, mixed> $finding */
@@ -466,13 +470,27 @@ final class StackLauncher
             return $image;
         }
 
-        $dockerfile = $proofDirectory . DIRECTORY_SEPARATOR . 'Dockerfile.php-runtime';
-        file_put_contents($dockerfile, $definition);
-        $this->checked(
-            ['docker', 'build', '--tag', $image, '--file', $dockerfile, $proofDirectory],
-            $root,
-            $this->buildTimeout,
-        );
+        $lock = $this->runtimeImageMutex->acquire();
+        try {
+            $existing = $this->processRunner->run(
+                ['docker', 'image', 'inspect', $image],
+                $root,
+                $this->launchTimeout,
+            );
+            if ($existing->exitCode === 0) {
+                return $image;
+            }
+
+            $dockerfile = $proofDirectory . DIRECTORY_SEPARATOR . 'Dockerfile.php-runtime';
+            file_put_contents($dockerfile, $definition);
+            $this->checked(
+                ['docker', 'build', '--tag', $image, '--file', $dockerfile, $proofDirectory],
+                $root,
+                $this->buildTimeout,
+            );
+        } finally {
+            $lock->release();
+        }
         return $image;
     }
 

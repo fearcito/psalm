@@ -11,10 +11,12 @@ use Psalm\Internal\Online\ProcessRunner;
 use Psalm\Internal\Online\PublicReport;
 use Psalm\Internal\Online\RepositoryManager;
 use Psalm\Internal\Online\RunDeadlineReached;
+use Psalm\Internal\Online\RunInterrupted;
 use Psalm\Internal\Online\RunRecorder;
 use Psalm\Internal\Online\RunWindow;
 use Psalm\Internal\Online\SatoriSynchronizer;
 use Psalm\Internal\Online\Scanner;
+use Psalm\Internal\Online\SonnetPlanner;
 use RuntimeException;
 use Symfony\Component\Filesystem\Filesystem;
 
@@ -112,9 +114,185 @@ final class PsalmOnlineEndToEndTest extends TestCase
         ]);
         self::assertSame(60, $options->runMinutes);
         self::assertSame(45, $options->runDrainMinutes);
+        self::assertSame(2, $options->staticParallel);
+        self::assertSame(10, $options->parallelDeterministic);
+        self::assertSame(2, $options->parallelSonnet);
+        self::assertSame(12, $options->parallelDocker);
+        self::assertSame(24, $options->maxCheckouts);
+        self::assertFalse($options->sonnetExplicitTargets);
 
         $this->expectException(InvalidArgumentException::class);
         Options::parse(['psalm', 'online', '--run-minutes=45', '--run-drain-minutes=45']);
+    }
+
+    public function testOnlineValidatesParallelCapacity(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('--parallel-deterministic plus --parallel-sonnet');
+        Options::parse([
+            'psalm',
+            'online',
+            '--parallel-deterministic=10',
+            '--parallel-sonnet=3',
+            '--parallel-docker=12',
+        ]);
+    }
+
+    public function testOnlineDeduplicatesExactRepositoryTargets(): void
+    {
+        $options = Options::parse([
+            'psalm',
+            'online',
+            '--repo=acme/app',
+            '--repo=acme/app',
+        ]);
+        self::assertSame(['acme/app'], (new RepositoryManager(new ProcessRunner()))->targets($options));
+    }
+
+    public function testSonnetPlannerOnlyAppliesBoundedRequestHints(): void
+    {
+        $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnlineSonnet-' . bin2hex(random_bytes(8));
+        $filesystem = new Filesystem();
+        $filesystem->mkdir($workspace);
+        $claude = $workspace . '/claude';
+        $claudeScript = <<<'SH'
+#!/bin/sh
+cat > '__PROMPT__'
+printf '%s\n' '{"result":"{\"fingerprints\":[\"second\",\"first\"],\"plans\":[{\"fingerprint\":\"second\",\"method\":\"GET\",\"path\":\"/api/fetch\",\"entry\":{\"kind\":\"body\",\"name\":\"target\"},\"siblings\":{\"mode\":\"raw\"}},{\"fingerprint\":\"first\",\"method\":\"GET\",\"path\":\"/../escape\",\"entry\":{\"kind\":\"query\",\"name\":\"url\"}}]}"}'
+SH;
+        file_put_contents($claude, str_replace('__PROMPT__', $workspace . '/prompt.json', $claudeScript));
+        chmod($claude, 0700);
+
+        try {
+            $recorder = new RunRecorder($workspace . '/run');
+            $planned = (new SonnetPlanner(
+                new ProcessRunner(null, $recorder),
+                'test-sonnet',
+                5,
+                $recorder,
+                $claude,
+            ))->plan('acme/app', [
+                ['fingerprint' => 'first', 'family' => 'server-side-request-forgery', 'input' => ['key' => 'url']],
+                [
+                    'fingerprint' => 'second',
+                    'family' => 'server-side-request-forgery',
+                    'input' => ['key' => 'uri', 'companion_parameters' => ['password' => 'private-literal']],
+                ],
+            ], $workspace . '/plan.json');
+
+            self::assertSame(['second', 'first'], array_column($planned, 'fingerprint'));
+            self::assertSame([
+                'method' => 'POST',
+                'request_path' => '/api/fetch',
+                'key' => 'target',
+            ], $planned[0]['sonnet_input'] ?? null);
+            self::assertArrayNotHasKey('sonnet_input', $planned[1]);
+            self::assertFileExists($workspace . '/plan.json');
+            $prompt = (string) file_get_contents($workspace . '/prompt.json');
+            self::assertStringNotContainsString('private-literal', $prompt);
+            self::assertStringContainsString('companion_parameter_names', $prompt);
+        } finally {
+            $filesystem->remove($workspace);
+        }
+    }
+
+    public function testOnlineRunsOnlyTheConfiguredNumberOfStaticScansConcurrently(): void
+    {
+        $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnlineParallel-' . bin2hex(random_bytes(8));
+        $filesystem = new Filesystem();
+        $filesystem->mkdir($workspace);
+        $state = $workspace . '/state.json';
+        file_put_contents($state, '{"active":0,"maximum":0}');
+        $fakePsalm = $workspace . '/psalm';
+        $script = <<<'PHP'
+<?php
+$statePath = '__STATE__';
+$update = static function (int $change) use ($statePath): void {
+    $handle = fopen($statePath, 'c+');
+    flock($handle, LOCK_EX);
+    $contents = stream_get_contents($handle);
+    $state = json_decode($contents === '' ? '{}' : $contents, true);
+    $state['active'] = ($state['active'] ?? 0) + $change;
+    $state['maximum'] = max($state['maximum'] ?? 0, $state['active']);
+    ftruncate($handle, 0);
+    rewind($handle);
+    fwrite($handle, json_encode($state));
+    fflush($handle);
+    flock($handle, LOCK_UN);
+    fclose($handle);
+};
+$update(1);
+usleep(250000);
+$update(-1);
+foreach ($argv as $argument) {
+    if (str_starts_with($argument, '--report=')) {
+        file_put_contents(substr($argument, strlen('--report=')), '[]');
+    }
+}
+PHP;
+        file_put_contents($fakePsalm, str_replace('__STATE__', $state, $script));
+        $wrapper = $workspace . '/run.php';
+        file_put_contents($wrapper, <<<'PHP'
+<?php
+require $argv[1];
+exit(Psalm\Internal\Cli\Online::run(array_slice($argv, 2)));
+PHP);
+        $repositories = [];
+        for ($index = 0; $index < 12; $index++) {
+            $repository = $workspace . '/repository-' . $index;
+            $filesystem->mkdir($repository);
+            file_put_contents($repository . '/index.php', "<?php\n");
+            $repositories[] = $repository;
+        }
+        $process = null;
+
+        try {
+            $command = [
+                PHP_BINARY,
+                $wrapper,
+                dirname($this->psalm) . '/vendor/autoload.php',
+                $fakePsalm,
+                'online',
+                '--static-only',
+                '--static-parallel=2',
+                '--parallel-deterministic=10',
+                '--parallel-sonnet=2',
+                '--parallel-docker=12',
+                '--sonnet-explicit-targets',
+                '--max-checkouts=12',
+                '--no-progress',
+                '--out=' . $workspace . '/output',
+            ];
+            foreach ($repositories as $repository) {
+                $command[] = '--repo=' . $repository;
+            }
+            $process = self::newProcess($command, $workspace, self::agentEnvVarsToUnset());
+            $process->run();
+            self::assertSame(0, $process->getExitCode(), $process->getErrorOutput());
+
+            /** @var mixed $counts */
+            $counts = json_decode((string) file_get_contents($state), true, 512, JSON_THROW_ON_ERROR);
+            self::assertIsArray($counts);
+            self::assertSame(2, $counts['maximum'] ?? null);
+            self::assertSame(0, $counts['active'] ?? null);
+            $reports = glob($workspace . '/output/runs/*/run.json');
+            self::assertIsArray($reports);
+            self::assertCount(1, $reports);
+            /** @var mixed $report */
+            $report = json_decode((string) file_get_contents($reports[0]), true, 512, JSON_THROW_ON_ERROR);
+            self::assertIsArray($report);
+            $runs = $report['repository_runs'] ?? null;
+            self::assertIsArray($runs);
+            self::assertCount(10, array_filter($runs, static fn(mixed $run): bool => is_array($run)
+                && ($run['lane'] ?? null) === 'deterministic'));
+            self::assertCount(2, array_filter($runs, static fn(mixed $run): bool => is_array($run)
+                && ($run['lane'] ?? null) === 'sonnet'));
+        } finally {
+            if ($process?->isRunning()) {
+                $process->stop(5, SIGTERM);
+            }
+            $filesystem->remove($workspace);
+        }
     }
 
     public function testOnlineDeadlineKillsTheRunningProcess(): void
@@ -134,6 +312,57 @@ final class PsalmOnlineEndToEndTest extends TestCase
 
         $this->expectException(RunDeadlineReached::class);
         (new ProcessRunner($window))->run([PHP_BINARY, '-r', 'usleep(100000);'], __DIR__, 5);
+    }
+
+    public function testOnlineRecordsOneTerminalEventForATimedOutProcess(): void
+    {
+        $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnlineTimeout-' . bin2hex(random_bytes(8));
+        $filesystem = new Filesystem();
+        $filesystem->mkdir($workspace);
+        try {
+            $recorder = new RunRecorder($workspace . '/run');
+            try {
+                (new ProcessRunner(null, $recorder))->run(
+                    [PHP_BINARY, '-r', 'usleep(1500000);'],
+                    $workspace,
+                    1,
+                );
+                self::fail('The process should have timed out');
+            } catch (RuntimeException $e) {
+                self::assertStringContainsString('timed out', $e->getMessage());
+            }
+            $events = array_values(array_filter(explode(
+                "\n",
+                trim((string) file_get_contents($workspace . '/run/events.ndjson')),
+            )));
+            $finished = array_filter($events, static fn(string $event): bool => str_contains(
+                $event,
+                '"event":"process.finished"',
+            ));
+            self::assertCount(1, $finished);
+            self::assertStringContainsString('"outcome":"timed-out"', array_values($finished)[0]);
+        } finally {
+            $filesystem->remove($workspace);
+        }
+    }
+
+    public function testInterruptedRunnerRejectsNewWorkButAllowsCleanup(): void
+    {
+        $runner = new ProcessRunner();
+        $runner->stopAll(SIGTERM);
+        try {
+            $runner->run([PHP_BINARY, '-r', 'echo "late";'], __DIR__, 5);
+            self::fail('Interrupted runners must reject new work');
+        } catch (RunInterrupted $e) {
+            self::assertSame(SIGTERM, $e->signal);
+        }
+        $cleanup = $runner->run(
+            [PHP_BINARY, '-r', 'echo "cleanup";'],
+            __DIR__,
+            5,
+            ignoreRunDeadline: true,
+        );
+        self::assertSame('cleanup', $cleanup->stdout);
     }
 
     public function testOnlineBoundsAndRecordsProcessOutput(): void
@@ -345,7 +574,7 @@ SH;
 require $argv[4];
 $recorder = new Psalm\Internal\Online\RunRecorder($argv[1]);
 $recorder->checkpoint(['schema' => 'psalm-online/v1', 'status' => 'running']);
-$recorder->installFailureHandlers(static function (): void {
+$recorder->installFailureHandlers(static function (int $_signal): void {
 });
 $runner = new Psalm\Internal\Online\ProcessRunner(null, $recorder);
 $exit = 0;
@@ -394,6 +623,99 @@ PHP);
         }
     }
 
+    public function testOnlineSignalStopsEveryConcurrentChild(): void
+    {
+        if (!function_exists('pcntl_signal') || !function_exists('posix_kill')) {
+            self::markTestSkipped('pcntl and posix are required to verify signal cleanup');
+        }
+
+        $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnlineConcurrentSignal-'
+            . bin2hex(random_bytes(8));
+        $filesystem = new Filesystem();
+        $filesystem->mkdir($workspace);
+        $script = $workspace . '/signal.php';
+        $process = null;
+        file_put_contents($script, <<<'PHP'
+<?php
+require $argv[2];
+$recorder = new Psalm\Internal\Online\RunRecorder($argv[1] . '/run');
+$runner = new Psalm\Internal\Online\ProcessRunner(null, $recorder);
+$recorder->checkpoint(['schema' => 'psalm-online/v1', 'status' => 'running']);
+$recorder->installFailureHandlers(static function (int $signal) use ($runner): void {
+    $runner->stopAll($signal);
+});
+$futures = [];
+for ($index = 0; $index < 3; $index++) {
+    $ready = $argv[1] . '/ready-' . $index;
+    $futures[] = Amp\async(static fn() => $runner->run(
+        [PHP_BINARY, '-r', 'file_put_contents($argv[1], (string) getmypid()); while (true) { usleep(10000); }', $ready],
+        $argv[1],
+        5,
+    ));
+}
+$exit = 0;
+try {
+    Amp\Future\await($futures);
+} catch (Psalm\Internal\Online\RunInterrupted $interrupted) {
+    $exit = 128 + $interrupted->signal;
+}
+exit($exit);
+PHP);
+
+        try {
+            $process = self::newProcess(
+                [PHP_BINARY, $script, $workspace, dirname($this->psalm) . '/vendor/autoload.php'],
+                $workspace,
+                self::agentEnvVarsToUnset(),
+            );
+            $process->start();
+            $deadline = microtime(true) + 30.0;
+            do {
+                $ready = glob($workspace . '/ready-*');
+                if (is_array($ready) && count($ready) === 3) {
+                    break;
+                }
+                usleep(1_000);
+            } while ($process->isRunning() && microtime(true) < $deadline);
+            self::assertTrue($process->isRunning());
+            self::assertIsArray($ready);
+            self::assertCount(3, $ready);
+
+            $process->signal(SIGTERM);
+            self::assertSame(143, $process->wait(), $process->getErrorOutput());
+            /** @var mixed $checkpoint */
+            $checkpoint = json_decode(
+                (string) file_get_contents($workspace . '/run/run.partial.json'),
+                true,
+                512,
+                JSON_THROW_ON_ERROR,
+            );
+            self::assertIsArray($checkpoint);
+            self::assertSame(
+                'interrupted',
+                $checkpoint['status'] ?? null,
+                (string) file_get_contents($workspace . '/run/events.ndjson'),
+            );
+            foreach ($ready as $pidFile) {
+                self::assertFalse(posix_kill((int) trim((string) file_get_contents($pidFile)), 0));
+            }
+        } finally {
+            if ($process?->isRunning()) {
+                $process->stop(5, SIGTERM);
+            }
+            $ready = glob($workspace . '/ready-*');
+            if (is_array($ready)) {
+                foreach ($ready as $pidFile) {
+                    $pid = (int) trim((string) file_get_contents($pidFile));
+                    if (posix_kill($pid, 0)) {
+                        posix_kill($pid, SIGKILL);
+                    }
+                }
+            }
+            $filesystem->remove($workspace);
+        }
+    }
+
     public function testOnlinePublicReportOmitsPrivateRuntimeEvidence(): void
     {
         $report = PublicReport::sanitize([
@@ -413,6 +735,7 @@ PHP);
             ]],
             'findings' => [[
                 'input' => ['companion_parameters' => ['password' => 'hunter2']],
+                'sonnet_input' => ['companion_parameters' => ['token' => 'sonnet-secret']],
                 'verification' => [
                     'exploited' => true,
                     'attack_sink_reached' => true,
@@ -436,12 +759,23 @@ PHP);
                         'declared_launch_failure' => 'secret launch output',
                     ],
                 ],
+                'verification_attempts' => [
+                    'sonnet' => [
+                        'attack_parameters' => ['token' => 'sonnet-attempt-secret'],
+                        'attack_sink_reached' => false,
+                        'causal_effect_observed' => false,
+                        'benign_control_passed' => true,
+                        'proof' => ['command' => 'curl sonnet-attempt-secret'],
+                    ],
+                ],
             ]],
         ]);
         $json = json_encode($report, JSON_THROW_ON_ERROR);
 
         self::assertStringNotContainsString('hunter2', $json);
         self::assertStringNotContainsString('control-secret', $json);
+        self::assertStringNotContainsString('sonnet-secret', $json);
+        self::assertStringNotContainsString('sonnet-attempt-secret', $json);
         self::assertStringNotContainsString('raw HTTP response', $json);
         self::assertStringNotContainsString('secret process output', $json);
         self::assertStringNotContainsString('secret launch output', $json);

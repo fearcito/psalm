@@ -24,8 +24,12 @@ never run their Compose model against the Docker daemon; only an explicitly sele
 file. A terminal state other than `completed` exits nonzero, including repository errors and the hard deadline.
 
 Use `--run-minutes=N --run-drain-minutes=M` for a bounded discovery pass. The total includes the drain window; Psalm
-stops admitting repositories when `M` minutes remain, finishes the in-flight repository, and caps child processes at
-the hard deadline. The JSON lists targets that were discovered but not admitted.
+stops admitting repositories when `M` minutes remain, finishes admitted work, and caps child processes at the hard
+deadline. The JSON lists targets that were discovered but not admitted. The production defaults are
+`--static-parallel=2`, `--parallel-deterministic=10`, `--parallel-sonnet=2`, `--parallel-docker=12`, and
+`--max-checkouts=24`. Sonnet only ranks findings and proposes bounded GET/POST request shapes; deterministic payloads,
+sink instrumentation, oracles, and controls decide every result. Set `--parallel-sonnet=0` to disable that lane.
+Only public discovery uses Sonnet by default. `--sonnet-explicit-targets` opts explicitly supplied source into it.
 
 ## Output formats
 
