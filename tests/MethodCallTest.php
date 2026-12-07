@@ -3706,6 +3706,21 @@ final class MethodCallTest extends TestCase
                         }
                     }',
             ],
+            'emptyLiteralDynamicMethodNameDoesNotCrash' => [
+                'code' => '<?php
+                    final class Handler {
+                        public static function run(): void {}
+                    }
+
+                    $handler = new Handler();
+                    $empty = "";
+                    $handler->{$empty}();
+                    Handler::{$empty}();
+
+                    $maybe = random_int(0, 1) ? "" : "run";
+                    $handler->{$maybe}();
+                    Handler::{$maybe}();',
+            ],
             'unknownMethodCallWithProperty' => [
                 'code' => '<?php
                     class A {

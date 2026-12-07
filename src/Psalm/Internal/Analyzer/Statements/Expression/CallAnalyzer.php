@@ -2337,7 +2337,7 @@ abstract class CallAnalyzer
         $names = [];
 
         foreach ($name_type->getAtomicTypes() as $atomic) {
-            if (!$atomic instanceof TLiteralString) {
+            if (!$atomic instanceof TLiteralString || $atomic->value === '') {
                 return null;
             }
 

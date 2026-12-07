@@ -1839,7 +1839,7 @@ final class TemplateStandinTypeReplacer
 
             $mapped_type_atomic_types = array_values($mapped_type->getAtomicTypes());
 
-            if (count($mapped_type_atomic_types) > 1
+            if (count($mapped_type_atomic_types) !== 1
                 || !$mapped_type_atomic_types[0] instanceof TTemplateParam
             ) {
                 return $mapped_type;
