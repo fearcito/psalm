@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Psalm\Internal\Online;
 
+use Generator;
 use JsonException;
 use RuntimeException;
 
@@ -14,9 +15,13 @@ use function array_unique;
 use function array_values;
 use function bin2hex;
 use function count;
+use function ctype_space;
+use function fclose;
+use function feof;
 use function file_exists;
-use function file_get_contents;
 use function file_put_contents;
+use function fopen;
+use function fread;
 use function hash;
 use function implode;
 use function is_array;
@@ -111,7 +116,13 @@ final class Scanner
                 $root,
                 $this->timeout,
             );
-            $reportJson = file_exists($report) ? file_get_contents($report) : false;
+            if ($result->exitCode !== 0 && $result->exitCode !== 2) {
+                throw new RuntimeException('Psalm scan failed: ' . trim($result->stderr . "\n" . $result->stdout));
+            }
+            if (!file_exists($report)) {
+                throw new RuntimeException('Psalm did not write its JSON report');
+            }
+            $findings = self::findingsFromReport($root, $report);
         } finally {
             $reportRemoved = !file_exists($report) || unlink($report);
             if ($autoloadHidden && !rename($hiddenAutoload, $autoload)) {
@@ -125,27 +136,17 @@ final class Scanner
             }
         }
 
-        if ($result->exitCode !== 0 && $result->exitCode !== 2) {
-            throw new RuntimeException('Psalm scan failed: ' . trim($result->stderr . "\n" . $result->stdout));
-        }
-        if (!is_string($reportJson)) {
-            throw new RuntimeException('Psalm did not write its JSON report');
-        }
+        return $findings;
+    }
 
-        try {
-            /** @var mixed $decoded */
-            $decoded = json_decode($reportJson, true, 512, JSON_THROW_ON_ERROR);
-        } catch (JsonException $e) {
-            throw new RuntimeException('Psalm wrote invalid JSON: ' . trim($reportJson), 0, $e);
-        }
-        if (!is_array($decoded)) {
-            throw new RuntimeException('Psalm returned an unexpected JSON report');
-        }
-
+    /**
+     * @return list<array<string, mixed>>
+     */
+    private static function findingsFromReport(string $root, string $report): array
+    {
         $findings = [];
         $seen = [];
-        $issues = array_filter($decoded, is_array(...));
-        foreach ($issues as $issue) {
+        foreach (self::reportItems($report) as $issue) {
             if (!is_string($issue['type'] ?? null)) {
                 continue;
             }
@@ -194,6 +195,107 @@ final class Scanner
         }
 
         return $findings;
+    }
+
+    /**
+     * Decode Psalm's top-level report array one issue at a time. Taint traces can make a report tens of megabytes;
+     * retaining the encoded report and its decoded copy makes the long-running coordinator exceed PHP's memory limit.
+     *
+     * @return Generator<int, array<array-key, mixed>>
+     */
+    private static function reportItems(string $report): Generator
+    {
+        $handle = fopen($report, 'rb');
+        if ($handle === false) {
+            throw new RuntimeException('Could not open Psalm JSON report');
+        }
+        $arrayStarted = false;
+        $arrayFinished = false;
+        $item = '';
+        $depth = 0;
+        $inString = false;
+        $escaped = false;
+        try {
+            while (!feof($handle)) {
+                $chunk = fread($handle, 65_536);
+                if ($chunk === false) {
+                    throw new RuntimeException('Could not read Psalm JSON report');
+                }
+                $length = strlen($chunk);
+                for ($offset = 0; $offset < $length; $offset++) {
+                    $character = $chunk[$offset];
+                    if (!$arrayStarted) {
+                        if (ctype_space($character)) {
+                            continue;
+                        }
+                        if ($character !== '[') {
+                            throw new RuntimeException('Psalm returned an unexpected JSON report');
+                        }
+                        $arrayStarted = true;
+                        continue;
+                    }
+                    if ($arrayFinished) {
+                        if (!ctype_space($character)) {
+                            throw new RuntimeException('Psalm returned trailing JSON report data');
+                        }
+                        continue;
+                    }
+                    if ($item === '') {
+                        if (ctype_space($character) || $character === ',') {
+                            continue;
+                        }
+                        if ($character === ']') {
+                            $arrayFinished = true;
+                            continue;
+                        }
+                        if ($character !== '{') {
+                            throw new RuntimeException('Psalm returned a non-object JSON report item');
+                        }
+                        $item = '{';
+                        $depth = 1;
+                        continue;
+                    }
+
+                    $item .= $character;
+                    if ($inString) {
+                        if ($escaped) {
+                            $escaped = false;
+                        } elseif ($character === '\\') {
+                            $escaped = true;
+                        } elseif ($character === '"') {
+                            $inString = false;
+                        }
+                        continue;
+                    }
+                    if ($character === '"') {
+                        $inString = true;
+                    } elseif ($character === '{' || $character === '[') {
+                        $depth++;
+                    } elseif ($character === '}' || $character === ']') {
+                        $depth--;
+                    }
+                    if ($depth !== 0) {
+                        continue;
+                    }
+                    try {
+                        /** @var mixed $decoded */
+                        $decoded = json_decode($item, true, 512, JSON_THROW_ON_ERROR);
+                    } catch (JsonException $e) {
+                        throw new RuntimeException('Psalm wrote an invalid JSON report item', 0, $e);
+                    }
+                    if (!is_array($decoded)) {
+                        throw new RuntimeException('Psalm returned a non-object JSON report item');
+                    }
+                    yield $decoded;
+                    $item = '';
+                }
+            }
+        } finally {
+            fclose($handle);
+        }
+        if (!$arrayStarted || !$arrayFinished || $item !== '') {
+            throw new RuntimeException('Psalm wrote a truncated JSON report');
+        }
     }
 
     /**

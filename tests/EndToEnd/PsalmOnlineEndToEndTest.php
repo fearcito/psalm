@@ -1150,6 +1150,67 @@ PHP);
         }
     }
 
+    public function testOnlineScannerStreamsAReportLargerThanItsMemoryLimit(): void
+    {
+        $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnlineLargeReport-'
+            . bin2hex(random_bytes(8));
+        $filesystem = new Filesystem();
+        $filesystem->mkdir($workspace);
+        $fakePsalm = $workspace . '/psalm.php';
+        file_put_contents($fakePsalm, <<<'PHP'
+<?php
+$report = null;
+foreach ($argv as $argument) {
+    if (str_starts_with($argument, '--report=')) {
+        $report = substr($argument, strlen('--report='));
+    }
+}
+if (!is_string($report)) {
+    exit(3);
+}
+$handle = fopen($report, 'wb');
+fwrite($handle, '[');
+$item = json_encode(['type' => 'InvalidReturnType', 'message' => str_repeat('x', 65_536)]);
+for ($index = 0; $index < 800; $index++) {
+    fwrite($handle, ($index === 0 ? '' : ',') . $item);
+}
+fwrite($handle, ']');
+fclose($handle);
+PHP);
+        $wrapper = $workspace . '/scan.php';
+        file_put_contents($wrapper, <<<'PHP'
+<?php
+require $argv[1];
+$scanner = new Psalm\Internal\Online\Scanner(
+    new Psalm\Internal\Online\ProcessRunner(),
+    $argv[2],
+    20,
+);
+echo count($scanner->scan($argv[3]));
+PHP);
+
+        try {
+            $result = (new ProcessRunner())->run(
+                [
+                    PHP_BINARY,
+                    '-d',
+                    'memory_limit=64M',
+                    $wrapper,
+                    dirname(__DIR__, 2) . '/vendor/autoload.php',
+                    $fakePsalm,
+                    $workspace,
+                ],
+                $workspace,
+                30,
+            );
+            self::assertSame(0, $result->exitCode, $result->stderr);
+            self::assertSame('0', $result->stdout);
+            self::assertSame([], glob($workspace . '/.psalm-online-report-*.json'));
+        } finally {
+            $filesystem->remove($workspace);
+        }
+    }
+
     public function testOnlineDoesNotTreatAProjectFunctionAsARemovedPhpFunction(): void
     {
         $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnline-' . bin2hex(random_bytes(8));
