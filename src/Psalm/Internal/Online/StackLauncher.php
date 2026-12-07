@@ -55,12 +55,16 @@ use const DIRECTORY_SEPARATOR;
 use const JSON_PRETTY_PRINT;
 use const JSON_THROW_ON_ERROR;
 use const JSON_UNESCAPED_SLASHES;
+use const T_CLASS;
 use const T_DOUBLE_COLON;
+use const T_ENUM;
 use const T_FUNCTION;
+use const T_INTERFACE;
 use const T_NEW;
 use const T_NULLSAFE_OBJECT_OPERATOR;
 use const T_OBJECT_OPERATOR;
 use const T_STRING;
+use const T_TRAIT;
 
 /**
  * Builds and launches the repository's declared application stack in Docker. A declared stack that fails to build
@@ -572,6 +576,8 @@ final class StackLauncher
     private static function phpVersion(string $root): string
     {
         $version = '8.3';
+        $phpFiles = [];
+        $definedFunctions = [];
         $files = new RecursiveIteratorIterator(
             new RecursiveCallbackFilterIterator(
                 new RecursiveDirectoryIterator($root, FilesystemIterator::SKIP_DOTS),
@@ -584,11 +590,24 @@ final class StackLauncher
                 || !$file->isFile() || strtolower($file->getExtension()) !== 'php' || $file->getSize() > 1_000_000) {
                 continue;
             }
-            $code = file_get_contents($file->getPathname());
+            $path = $file->getPathname();
+            $phpFiles[] = $path;
+            $code = file_get_contents($path);
             if (!is_string($code)) {
                 continue;
             }
-            $required = self::requiredPhpVersion($code);
+
+            foreach (self::definedFunctions($code) as $function) {
+                $definedFunctions[$function] = true;
+            }
+        }
+
+        foreach ($phpFiles as $path) {
+            $code = file_get_contents($path);
+            if (!is_string($code)) {
+                continue;
+            }
+            $required = self::requiredPhpVersion($code, $definedFunctions);
             if ($required === '5.6') {
                 return $required;
             }
@@ -600,8 +619,58 @@ final class StackLauncher
         return $version;
     }
 
-    /** @return '5.6'|'7.4'|null */
-    private static function requiredPhpVersion(string $code): ?string
+    /** @return list<lowercase-string> */
+    private static function definedFunctions(string $code): array
+    {
+        try {
+            $tokens = PhpToken::tokenize($code);
+        } catch (Throwable) {
+            return [];
+        }
+
+        $functions = [];
+        $classScopes = [];
+        $pendingClass = false;
+        $braceDepth = 0;
+        $previous = null;
+        foreach ($tokens as $index => $token) {
+            if (in_array($token->id, [T_CLASS, T_ENUM, T_INTERFACE, T_TRAIT], true)
+                && $previous !== T_DOUBLE_COLON
+            ) {
+                $pendingClass = true;
+            } elseif ($token->text === '{') {
+                $braceDepth++;
+                if ($pendingClass) {
+                    $classScopes[$braceDepth] = true;
+                    $pendingClass = false;
+                }
+            } elseif ($token->text === '}') {
+                unset($classScopes[$braceDepth]);
+                $braceDepth--;
+            } elseif ($token->id === T_FUNCTION && $classScopes === []) {
+                $next = $index + 1;
+                while (isset($tokens[$next]) && ($tokens[$next]->isIgnorable() || $tokens[$next]->text === '&')) {
+                    $next++;
+                }
+                if (isset($tokens[$next]) && $tokens[$next]->id === T_STRING) {
+                    $functions[] = strtolower($tokens[$next]->text);
+                }
+            }
+
+            if ($token->isIgnorable()) {
+                continue;
+            }
+            $previous = $token->id;
+        }
+
+        return $functions;
+    }
+
+    /**
+     * @param array<lowercase-string, true> $definedFunctions
+     * @return '5.6'|'7.4'|null
+     */
+    private static function requiredPhpVersion(string $code, array $definedFunctions): ?string
     {
         try {
             $tokens = PhpToken::tokenize($code);
@@ -627,16 +696,19 @@ final class StackLauncher
                 }
                 if (isset($tokens[$next]) && $tokens[$next]->text === '(') {
                     $name = strtolower($token->text);
-                    if (str_starts_with($name, 'mysql_')
+                    if (!isset($definedFunctions[$name])
+                        && (str_starts_with($name, 'mysql_')
                         || in_array(
                             $name,
                             ['ereg', 'eregi', 'ereg_replace', 'eregi_replace', 'split', 'spliti', 'sql_regcase'],
                             true,
-                        )
+                        ))
                     ) {
                         return '5.6';
                     }
-                    if (in_array($name, ['each', 'create_function', 'money_format'], true)) {
+                    if (!isset($definedFunctions[$name])
+                        && in_array($name, ['each', 'create_function', 'money_format'], true)
+                    ) {
                         $required = '7.4';
                     }
                 }

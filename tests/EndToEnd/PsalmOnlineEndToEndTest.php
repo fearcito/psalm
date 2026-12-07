@@ -152,6 +152,57 @@ final class PsalmOnlineEndToEndTest extends TestCase
         }
     }
 
+    public function testOnlineDoesNotTreatAProjectFunctionAsARemovedPhpFunction(): void
+    {
+        $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnline-' . bin2hex(random_bytes(8));
+        $source = $workspace . DIRECTORY_SEPARATOR . 'source';
+        $filesystem = new Filesystem();
+        $filesystem->mkdir($source);
+        file_put_contents($source . DIRECTORY_SEPARATOR . 'index.php', <<<'PHP'
+        <?php
+
+        function mysql_to_rfc3339(string $date): string
+        {
+            return $date;
+        }
+
+        $action = $_GET['action'] ?? '';
+        mysql_to_rfc3339($action);
+        echo shell_exec("printf '%s' " . $_GET['host']);
+        PHP);
+
+        try {
+            $process = self::newProcess(
+                [
+                    PHP_BINARY,
+                    $this->psalm,
+                    'online',
+                    '--repo=' . $source,
+                    '--out=' . $workspace . DIRECTORY_SEPARATOR . 'runs',
+                    '--limit=1',
+                    '--no-fix',
+                    '--no-progress',
+                ],
+                dirname($this->psalm),
+                self::agentEnvVarsToUnset(),
+            );
+            $process->mustRun();
+
+            /** @var mixed $decoded */
+            $decoded = json_decode($process->getOutput(), true, 512, JSON_THROW_ON_ERROR);
+            self::assertIsArray($decoded);
+            self::assertSame([], $decoded['repository_errors'] ?? null);
+            self::assertSame(1, $decoded['summary']['static_findings'] ?? null);
+            self::assertSame(1, $decoded['summary']['exploited'] ?? null);
+            $finding = is_array($decoded['findings'][0] ?? null) ? $decoded['findings'][0] : [];
+            $verification = is_array($finding['verification'] ?? null) ? $finding['verification'] : [];
+            $stack = is_array($verification['stack'] ?? null) ? $verification['stack'] : [];
+            self::assertSame('8.3', $stack['php_version'] ?? null);
+        } finally {
+            $filesystem->remove($workspace);
+        }
+    }
+
     public function testOnlineExploitsAndFixesAllFourFamilies(): void
     {
         $fixture = __DIR__ . '/../fixtures/PsalmOnline';
