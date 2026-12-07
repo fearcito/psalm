@@ -346,6 +346,13 @@ final class PsalmOnlineEndToEndTest extends TestCase
             self::assertIsArray($report);
             self::assertSame('psalm-online/v1', $report['schema'] ?? null);
             self::assertSame('completed', $report['status'] ?? null);
+            $run = $report['run'] ?? null;
+            self::assertIsArray($run);
+            $tool = $run['tool'] ?? null;
+            self::assertIsArray($tool);
+            $commit = $tool['commit'] ?? null;
+            self::assertIsString($commit);
+            self::assertMatchesRegularExpression('/^[0-9a-f]{40}$/', $commit);
             self::assertSame(1, $report['summary']['static_findings'] ?? null);
             $findings = $report['findings'] ?? null;
             self::assertIsArray($findings);

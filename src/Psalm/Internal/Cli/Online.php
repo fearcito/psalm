@@ -33,10 +33,12 @@ use function basename;
 use function bin2hex;
 use function chmod;
 use function count;
+use function defined;
 use function dirname;
 use function file_get_contents;
 use function file_put_contents;
 use function fwrite;
+use function getenv;
 use function gmdate;
 use function hash;
 use function is_array;
@@ -44,6 +46,7 @@ use function is_file;
 use function is_string;
 use function json_encode;
 use function microtime;
+use function preg_match;
 use function random_bytes;
 use function realpath;
 use function str_starts_with;
@@ -56,6 +59,7 @@ use const JSON_THROW_ON_ERROR;
 use const JSON_UNESCAPED_SLASHES;
 use const PHP_BINARY;
 use const PHP_EOL;
+use const PSALM_VERSION;
 use const STDERR;
 
 /** @internal */
@@ -105,13 +109,17 @@ final class Online
             $recorder = new RunRecorder($runDirectory);
             $recorder->installFailureHandlers(static function (): void {
             });
+            $runWindow = $options->runMinutes === null
+                ? null
+                : RunWindow::fromMinutes($options->runMinutes, $options->runDrainMinutes);
+            $processRunner = new ProcessRunner($runWindow, $recorder);
             $run = [
                 'id' => basename($runDirectory),
                 'started_at' => gmdate('Y-m-d\TH:i:s\Z'),
                 'finished_at' => null,
                 'duration_ms' => null,
                 'outcome_reason_code' => null,
-                'tool' => ['name' => 'psalm'],
+                'tool' => self::toolMetadata($psalm, $processRunner),
                 'configuration' => self::configuration($options),
             ];
             $recorder->event('run.started', [
@@ -119,10 +127,6 @@ final class Online
                 'configuration' => $run['configuration'],
             ]);
 
-            $runWindow = $options->runMinutes === null
-                ? null
-                : RunWindow::fromMinutes($options->runMinutes, $options->runDrainMinutes);
-            $processRunner = new ProcessRunner($runWindow, $recorder);
             $repositoryManager = new RepositoryManager($processRunner);
             $scanner = new Scanner($processRunner, $psalm, $options->scanTimeout);
             $verifier = new Verifier(
@@ -908,6 +912,28 @@ final class Online
             'static_only' => $options->staticOnly,
             'fix' => $options->fix,
             'satori_sync' => $options->satoriSync,
+        ];
+    }
+
+    /** @return array{name: 'psalm', version: string, commit: string|null} */
+    private static function toolMetadata(string $psalm, ProcessRunner $processRunner): array
+    {
+        $commit = getenv('PSALM_ONLINE_COMMIT');
+        if (!is_string($commit) || preg_match('/^[0-9a-f]{40}$/', $commit) !== 1) {
+            try {
+                $result = $processRunner->run(['git', 'rev-parse', 'HEAD'], dirname($psalm), 30);
+                $candidate = trim($result->stdout);
+                $commit = $result->exitCode === 0 && preg_match('/^[0-9a-f]{40}$/', $candidate) === 1
+                    ? $candidate
+                    : null;
+            } catch (Throwable) {
+                $commit = null;
+            }
+        }
+        return [
+            'name' => 'psalm',
+            'version' => defined('PSALM_VERSION') ? PSALM_VERSION : 'unknown',
+            'commit' => $commit,
         ];
     }
 
