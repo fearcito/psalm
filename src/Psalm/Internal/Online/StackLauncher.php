@@ -29,6 +29,7 @@ use function dirname;
 use function file_get_contents;
 use function file_put_contents;
 use function get_object_vars;
+use function hash;
 use function implode;
 use function in_array;
 use function is_array;
@@ -413,12 +414,13 @@ final class StackLauncher
             ? 'public'
             : '';
         $phpVersion = self::phpVersion($root);
+        $runtimeImage = $this->phpRuntimeImage($proofDirectory, $phpVersion, $root);
         $dockerfile = $proofDirectory . DIRECTORY_SEPARATOR . 'Dockerfile.php-project';
-        file_put_contents($dockerfile, self::phpProjectDockerfile($documentRoot, $phpVersion));
+        file_put_contents($dockerfile, self::phpProjectDockerfile($documentRoot, $phpVersion, $runtimeImage));
         $image = 'psalm-online-php-project:' . $suffix;
         $name = 'psalm-online-php-project-' . $suffix;
         $this->checked(
-            ['docker', 'build', '--tag', $image, '--file', $dockerfile, $root],
+            ['docker', 'build', '--no-cache', '--tag', $image, '--file', $dockerfile, $root],
             $root,
             $this->buildTimeout,
         );
@@ -439,10 +441,39 @@ final class StackLauncher
             $this->processRunner,
             $published,
             $documentRoot,
-            ['strategy' => 'php-project-adapter', 'container_port' => 8080, 'php_version' => $phpVersion, ...$fallback],
+            [
+                'strategy' => 'php-project-adapter',
+                'container_port' => 8080,
+                'php_version' => $phpVersion,
+                'runtime_image' => $runtimeImage,
+                ...$fallback,
+            ],
             $cleanup,
             $this->launchTimeout,
         );
+    }
+
+    private function phpRuntimeImage(string $proofDirectory, string $phpVersion, string $root): string
+    {
+        $definition = self::phpRuntimeDockerfile($phpVersion);
+        $image = 'psalm-online-php-runtime:' . substr(hash('sha256', $definition), 0, 16);
+        $existing = $this->processRunner->run(
+            ['docker', 'image', 'inspect', $image],
+            $root,
+            $this->launchTimeout,
+        );
+        if ($existing->exitCode === 0) {
+            return $image;
+        }
+
+        $dockerfile = $proofDirectory . DIRECTORY_SEPARATOR . 'Dockerfile.php-runtime';
+        file_put_contents($dockerfile, $definition);
+        $this->checked(
+            ['docker', 'build', '--tag', $image, '--file', $dockerfile, $proofDirectory],
+            $root,
+            $this->buildTimeout,
+        );
+        return $image;
     }
 
     /**
@@ -877,18 +908,46 @@ final class StackLauncher
     }
 
     /** @psalm-pure */
-    private static function phpProjectDockerfile(string $documentRoot, string $phpVersion): string
+    private static function phpRuntimeDockerfile(string $phpVersion): string
     {
-        $root = $documentRoot === '' ? '/var/www/html' : '/var/www/html/' . $documentRoot;
         if ($phpVersion !== '8.3') {
-            // The Debian releases under these images are archived, so nothing is installed with apt. Their projects
-            // predate Composer, and their PHP extensions build from the PHP sources in the image.
             $extensions = $phpVersion === '5.6' ? 'mysql mysqli pdo_mysql' : 'mysqli pdo_mysql';
-            $dockerfile = <<<'DOCKERFILE'
+            return str_replace(
+                ['__PHP_VERSION__', '__EXTENSIONS__'],
+                [$phpVersion, $extensions],
+                <<<'DOCKERFILE'
 FROM php:__PHP_VERSION__-apache
 RUN docker-php-ext-install __EXTENSIONS__ && printf 'short_open_tag=On\n' > /usr/local/etc/php/conf.d/psalm-online.ini
+DOCKERFILE,
+            );
+        }
+
+        return <<<'DOCKERFILE'
+FROM php:8.3-apache
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        git unzip libcurl4-openssl-dev libonig-dev libxml2-dev libzip-dev default-mysql-client \
+    && docker-php-ext-install curl mbstring mysqli pdo_mysql xml zip \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=composer:2 /usr/bin/composer /usr/local/bin/composer
+DOCKERFILE;
+    }
+
+    /** @psalm-pure */
+    private static function phpProjectDockerfile(
+        string $documentRoot,
+        string $phpVersion,
+        string $runtimeImage,
+    ): string {
+        $root = $documentRoot === '' ? '/var/www/html' : '/var/www/html/' . $documentRoot;
+        $composer = $phpVersion === '8.3'
+            ? 'RUN if [ -f composer.json ]; then composer install --no-interaction --prefer-dist --no-progress; fi'
+            : '';
+        $dockerfile = <<<'DOCKERFILE'
+FROM __RUNTIME_IMAGE__
 WORKDIR /var/www/html
 COPY . /var/www/html
+__COMPOSER__
 RUN a2enmod rewrite headers \
     && sed -ri 's!Listen 80!Listen 8080!g; s!<VirtualHost \*:80>!<VirtualHost *:8080>!g' \
         /etc/apache2/ports.conf /etc/apache2/sites-available/000-default.conf
@@ -896,23 +955,10 @@ RUN sed -ri 's!/var/www/html!__DOCUMENT_ROOT__!g' /etc/apache2/sites-available/0
     && chown -R www-data:www-data /var/www/html
 EXPOSE 8080
 DOCKERFILE;
-            return str_replace(
-                ['__PHP_VERSION__', '__EXTENSIONS__', '__DOCUMENT_ROOT__'],
-                [$phpVersion, $extensions, $root],
-                $dockerfile,
-            );
-        }
-        $dockerfile = <<<'DOCKERFILE'
-FROM php:8.3-apache
-RUN apt-get update && apt-get install -y --no-install-recommends git unzip libcurl4-openssl-dev libonig-dev libxml2-dev libzip-dev default-mysql-client && docker-php-ext-install curl mbstring mysqli pdo_mysql xml zip && rm -rf /var/lib/apt/lists/*
-COPY --from=composer:2 /usr/bin/composer /usr/local/bin/composer
-WORKDIR /var/www/html
-COPY . /var/www/html
-RUN if [ -f composer.json ]; then composer install --no-interaction --prefer-dist --no-progress; fi
-RUN a2enmod rewrite headers && sed -ri 's!Listen 80!Listen 8080!g; s!<VirtualHost \*:80>!<VirtualHost *:8080>!g' /etc/apache2/ports.conf /etc/apache2/sites-available/000-default.conf
-RUN sed -ri 's!/var/www/html!__DOCUMENT_ROOT__!g' /etc/apache2/sites-available/000-default.conf && chown -R www-data:www-data /var/www/html
-EXPOSE 8080
-DOCKERFILE;
-        return str_replace('__DOCUMENT_ROOT__', $root, $dockerfile);
+        return str_replace(
+            ['__RUNTIME_IMAGE__', '__COMPOSER__', '__DOCUMENT_ROOT__'],
+            [$runtimeImage, $composer, $root],
+            $dockerfile,
+        );
     }
 }

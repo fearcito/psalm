@@ -20,6 +20,7 @@ use function file_put_contents;
 use function function_exists;
 use function gmdate;
 use function hrtime;
+use function intdiv;
 use function is_array;
 use function json_encode;
 use function pcntl_async_signals;
@@ -345,7 +346,14 @@ final class RunRecorder
     /** @psalm-pure */
     private static function bound(string $value, int $limit): string
     {
-        return strlen($value) > $limit ? substr($value, 0, $limit) . '…' : $value;
+        if (strlen($value) <= $limit) {
+            return $value;
+        }
+
+        $marker = "\n… [truncated] …\n";
+        $available = $limit - strlen($marker);
+        $head = intdiv($available, 2);
+        return substr($value, 0, $head) . $marker . substr($value, -($available - $head));
     }
 
     /**

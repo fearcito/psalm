@@ -12,6 +12,8 @@ use RecursiveIteratorIterator;
 use RuntimeException;
 use SplFileInfo;
 
+use function Amp\delay;
+
 use function array_filter;
 use function array_map;
 use function array_slice;
@@ -58,8 +60,10 @@ use const JSON_THROW_ON_ERROR;
 /** @internal */
 final class RepositoryManager
 {
-    public function __construct(private readonly ProcessRunner $processRunner)
-    {
+    public function __construct(
+        private readonly ProcessRunner $processRunner,
+        private readonly string $git = 'git',
+    ) {
     }
 
     /**
@@ -112,11 +116,19 @@ final class RepositoryManager
 
         self::remove($destination);
         $remote = self::githubRemote($target);
-        $result = $this->processRunner->run(
-            ['git', 'clone', '--depth', '1', '--no-tags', '--', $remote, $destination],
-            dirname($destination),
-            120,
-        );
+        for ($attempt = 1;; $attempt++) {
+            $result = $this->processRunner->run(
+                [$this->git, 'clone', '--depth', '1', '--no-tags', '--', $remote, $destination],
+                dirname($destination),
+                120,
+                ['GIT_TERMINAL_PROMPT' => '0'],
+            );
+            if ($result->exitCode === 0 || $attempt === 3) {
+                break;
+            }
+            self::remove($destination);
+            delay(0.25 * (float) $attempt);
+        }
         if ($result->exitCode !== 0) {
             throw new RuntimeException('Could not clone ' . $target . ': ' . trim($result->stderr));
         }
@@ -129,7 +141,7 @@ final class RepositoryManager
         if (!is_dir($checkout . DIRECTORY_SEPARATOR . '.git')) {
             return null;
         }
-        $result = $this->processRunner->run(['git', 'rev-parse', 'HEAD'], $checkout, 30);
+        $result = $this->processRunner->run([$this->git, 'rev-parse', 'HEAD'], $checkout, 30);
         $revision = trim($result->stdout);
         if ($result->exitCode !== 0 || preg_match('/^[0-9a-f]{40}$/', $revision) !== 1) {
             return null;

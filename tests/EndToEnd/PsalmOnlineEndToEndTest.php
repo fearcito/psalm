@@ -9,11 +9,13 @@ use PHPUnit\Framework\TestCase;
 use Psalm\Internal\Online\Options;
 use Psalm\Internal\Online\ProcessRunner;
 use Psalm\Internal\Online\PublicReport;
+use Psalm\Internal\Online\RepositoryManager;
 use Psalm\Internal\Online\RunDeadlineReached;
 use Psalm\Internal\Online\RunRecorder;
 use Psalm\Internal\Online\RunWindow;
 use Psalm\Internal\Online\SatoriSynchronizer;
 use Psalm\Internal\Online\Scanner;
+use RuntimeException;
 use Symfony\Component\Filesystem\Filesystem;
 
 use function array_column;
@@ -167,6 +169,77 @@ final class PsalmOnlineEndToEndTest extends TestCase
             self::assertStringContainsString('"event":"process.finished"', $events);
             self::assertStringContainsString('PSALM_ONLINE_TEST_SECRET', $events);
             self::assertStringNotContainsString('must-not-be-recorded', $events);
+        } finally {
+            $filesystem->remove($workspace);
+        }
+    }
+
+    public function testOnlineRetriesFailedRepositoryClone(): void
+    {
+        $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnlineClone-' . bin2hex(random_bytes(8));
+        $filesystem = new Filesystem();
+        $filesystem->mkdir($workspace . '/checkouts');
+        $git = $workspace . '/git';
+        $attempts = $workspace . '/attempts';
+        $script = <<<'SH'
+#!/bin/sh
+set -eu
+count=0
+if [ -f '__ATTEMPTS__' ]; then count=$(cat '__ATTEMPTS__'); fi
+count=$((count + 1))
+printf '%s' "$count" > '__ATTEMPTS__'
+if [ "$count" -eq 1 ]; then
+    echo 'transient clone failure' >&2
+    exit 128
+fi
+destination=
+for argument in "$@"; do destination=$argument; done
+mkdir -p "$destination"
+SH;
+        file_put_contents($git, str_replace('__ATTEMPTS__', $attempts, $script));
+        chmod($git, 0700);
+
+        try {
+            $checkout = (new RepositoryManager(new ProcessRunner(), $git))->materialize(
+                'acme/repository',
+                $workspace . '/checkouts',
+                $workspace . '/output',
+            );
+
+            self::assertDirectoryExists($checkout);
+            self::assertSame('2', file_get_contents($attempts));
+        } finally {
+            $filesystem->remove($workspace);
+        }
+    }
+
+    public function testOnlineDiagnosticsPreserveMessageHeadAndTail(): void
+    {
+        $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnlineDiagnostic-' . bin2hex(random_bytes(8));
+        $filesystem = new Filesystem();
+        $filesystem->mkdir($workspace);
+
+        try {
+            $recorder = new RunRecorder($workspace);
+            $diagnostic = $recorder->diagnostic(
+                new RuntimeException('message-head-' . str_repeat('x', 5_000) . '-message-tail'),
+                'test/failure',
+            );
+            /** @var mixed $detail */
+            $detail = json_decode(
+                (string) file_get_contents($workspace . '/' . $diagnostic['artifact']),
+                true,
+                512,
+                JSON_THROW_ON_ERROR,
+            );
+            self::assertIsArray($detail);
+            $message = $detail['exceptions'][0]['message'] ?? null;
+            self::assertIsString($message);
+            self::assertStringStartsWith('message-head-', $message);
+            self::assertStringContainsString('… [truncated] …', $message);
+            self::assertStringEndsWith('-message-tail', $message);
+            self::assertLessThanOrEqual(4_000, strlen($message));
+            self::assertStringEndsWith('-message-tail', $diagnostic['message']);
         } finally {
             $filesystem->remove($workspace);
         }
@@ -784,6 +857,12 @@ final class PsalmOnlineEndToEndTest extends TestCase
             '"command":["docker","image","rm","-f","--no-prune","psalm-online-project:',
             $result['events'],
         );
+        self::assertStringContainsString(
+            '"command":["docker","build","--no-cache","--tag","psalm-online-php-project:',
+            $result['events'],
+        );
+        self::assertStringStartsWith('FROM psalm-online-php-runtime:', $result['dockerfile']);
+        self::assertStringNotContainsString('apt-get', $result['dockerfile']);
         $finding = $result['finding'];
         self::assertTrue($finding['verification']['exploited'] ?? false);
         self::assertTrue($finding['fix']['proven'] ?? false);
@@ -841,7 +920,7 @@ final class PsalmOnlineEndToEndTest extends TestCase
         self::assertStringContainsString('stopped during startup', $declaredFailure);
     }
 
-    /** @return array{finding: array<array-key, mixed>, events: string} */
+    /** @return array{finding: array<array-key, mixed>, events: string, dockerfile: string} */
     private function runOnlineStackFixture(string $name): array
     {
         $fixture = __DIR__ . '/../fixtures/PsalmOnlineStacks/' . $name;
@@ -878,11 +957,16 @@ final class PsalmOnlineEndToEndTest extends TestCase
             self::assertIsArray($private);
             $events = file_get_contents($runs[0] . '/events.ndjson');
             self::assertIsString($events);
+            $dockerfiles = glob($runs[0] . '/artifacts/*/original/Dockerfile.php-project');
+            self::assertIsArray($dockerfiles);
+            self::assertCount(1, $dockerfiles);
+            $dockerfile = file_get_contents($dockerfiles[0]);
+            self::assertIsString($dockerfile);
             $findings = $private['findings'] ?? null;
             self::assertIsArray($findings);
             $finding = $findings[0] ?? null;
             self::assertIsArray($finding);
-            return ['finding' => $finding, 'events' => $events];
+            return ['finding' => $finding, 'events' => $events, 'dockerfile' => $dockerfile];
         } finally {
             $filesystem->remove($workspace);
         }
