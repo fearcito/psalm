@@ -2693,6 +2693,8 @@ PHP);
         $proof = $verification['proof']['stdout'] ?? null;
         self::assertIsString($proof);
         self::assertStringContainsString('.listing-proof', $proof);
+        self::assertStringContainsString('=== Verifier-captured directory listing ===', $proof);
+        self::assertStringNotContainsString('=== Raw sandbox evidence ===', $proof);
     }
 
     public function testOnlineProvesAnAttackerSelectedGlob(): void

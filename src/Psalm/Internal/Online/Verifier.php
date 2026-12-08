@@ -1745,7 +1745,9 @@ final class Verifier
     ): string {
         $location = $file . (is_int($line) ? ':' . $line : '');
         $lines = [
-            '=== Raw sandbox evidence ===',
+            str_ends_with($evidencePath, '.listing-proof')
+                ? '=== Verifier-captured directory listing ==='
+                : '=== Raw sandbox evidence ===',
             '$ cat ' . self::shellQuote($evidencePath),
         ];
         if ($effectObserved && $effectDetail !== null) {
