@@ -13,6 +13,11 @@ local file inclusion, SSRF, filesystem access, SQL and NoSQL injection, HTML/att
 injection. When a deterministic fix operator exists, Psalm emits its patch only when the attack is blocked, the
 control still works, and restoring the original reproduces the exploit.
 
+The generated PHP adapter records a failed Composer installation and continues without the incomplete `vendor/`
+directory, so self-contained endpoints remain verifiable. Psalm attempts an unavailable repository stack once and
+links the remaining findings to that diagnostic. HTML text findings can use the deterministic escaping operator;
+attribute and URL-scheme findings still require their context-specific operators.
+
 Use repeated `--repo`, `--repos-file`, or GitHub discovery with `--since=72h --limit=20`. `--out` selects the
 durable private artifact root; `--no-fix` only verifies; `--no-progress` keeps stderr empty. Stdout and `report.json`
 use the redacted `psalm-online/v1` schema. Private raw evidence stays in `run.json`; phase events, atomic checkpoints,

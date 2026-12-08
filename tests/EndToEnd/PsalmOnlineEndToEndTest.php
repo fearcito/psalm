@@ -10,6 +10,7 @@ use InvalidArgumentException;
 use PHPUnit\Framework\TestCase;
 use Psalm\Internal\Online\AdjustableSemaphore;
 use Psalm\Internal\Online\EvolutionStore;
+use Psalm\Internal\Online\Fixer;
 use Psalm\Internal\Online\OnlineControl;
 use Psalm\Internal\Online\Options;
 use Psalm\Internal\Online\ProcessRunner;
@@ -48,6 +49,7 @@ use function file_put_contents;
 use function fileperms;
 use function filesize;
 use function function_exists;
+use function getenv;
 use function glob;
 use function hash;
 use function hash_file;
@@ -291,6 +293,14 @@ SH;
             ['event' => 'repository.admitted', 'repository' => 'acme/app', 'lane' => 'deterministic'],
             ['event' => 'repository.scan.finished', 'repository' => 'acme/app', 'finding_count' => 2],
             [
+                'event' => 'diagnostic.recorded',
+                'reason_code' => 'verify/failed',
+            ],
+            [
+                'event' => 'repository.failed',
+                'repository' => 'acme/broken',
+            ],
+            [
                 'event' => 'run.progress_summary',
                 'repositories_completed' => 1,
                 'repositories_total' => 100,
@@ -298,7 +308,9 @@ SH;
                 'findings' => 2,
                 'exploits' => 1,
                 'proven_fixes' => 1,
-                'failures' => 0,
+                'failures' => 2,
+                'repository_failures' => 1,
+                'verification_failures' => 1,
             ],
         ];
         file_put_contents(
@@ -325,6 +337,8 @@ SH;
             self::assertMatchesRegularExpression('/Static findings\s+2/', $result->stdout);
             self::assertMatchesRegularExpression('/Runtime exploits\s+1/', $result->stdout);
             self::assertMatchesRegularExpression('/Proven fixes\s+1/', $result->stdout);
+            self::assertMatchesRegularExpression('/Operational v\/r\/t\s+2/', $result->stdout);
+            self::assertStringContainsString('1 / 1 / 0', $result->stdout);
             self::assertStringContainsString('Where to improve', $result->stdout);
         } finally {
             $filesystem->remove($workspace);
@@ -352,6 +366,125 @@ SH;
         $second->release();
         $third = $thirdFuture->await(new TimeoutCancellation(1.0));
         $third->release();
+    }
+
+    public function testOnlineInterruptReleasesCapacityWaiters(): void
+    {
+        $semaphore = new AdjustableSemaphore(1);
+        $lock = $semaphore->acquire();
+        $waiting = async(static fn() => $semaphore->acquire());
+        delay(0.01);
+
+        $semaphore->interrupt(SIGTERM);
+        try {
+            $waiting->await(new TimeoutCancellation(0.5));
+            self::fail('The interrupted capacity waiter acquired a lock');
+        } catch (RunInterrupted $e) {
+            self::assertSame(SIGTERM, $e->signal);
+        } finally {
+            $lock->release();
+        }
+
+        $this->expectException(RunInterrupted::class);
+        $semaphore->acquire();
+    }
+
+    public function testOnlineHtmlFixerEscapesOnlyHtmlTextContexts(): void
+    {
+        $finding = [
+            'line' => 1,
+            'issue_type' => 'TaintedHtml',
+            'input' => ['expression' => "\$_GET['html']"],
+            'static' => ['selected_text' => "\$_GET['html']"],
+        ];
+        $candidate = (new Fixer())->fix($finding, "<?php echo \$_GET['html'];\n");
+
+        self::assertIsArray($candidate);
+        self::assertSame('html-output-escape-v1', $candidate['operator']);
+        self::assertStringContainsString(
+            "htmlspecialchars((string) \$_GET['html'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8')",
+            $candidate['code'],
+        );
+        $finding['issue_type'] = 'TaintedHtmlAttribute';
+        self::assertNull((new Fixer())->fix($finding, "<?php echo '<img src=' . \$_GET['html'] . '>';\n"));
+    }
+
+    public function testOnlineCachesRepositoryStackFailure(): void
+    {
+        $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnlineStackCache-'
+            . bin2hex(random_bytes(8));
+        $repository = $workspace . '/repository';
+        $bin = $workspace . '/bin';
+        $attempts = $workspace . '/docker-runs';
+        $filesystem = new Filesystem();
+        $filesystem->mkdir([$repository, $bin]);
+        foreach (['one', 'two', 'three'] as $name) {
+            file_put_contents($repository . '/' . $name . '.php', "<?php echo \$_GET['value'];\n");
+        }
+        $docker = <<<'SH'
+#!/bin/sh
+set -eu
+case "${1:-}" in
+  info)
+    printf '%s\n' 'test-server'
+    ;;
+  network|rm|volume|image)
+    ;;
+  run)
+    printf 'run\n' >> '__ATTEMPTS__'
+    printf '%s\n' 'simulated repository stack failure' >&2
+    exit 2
+    ;;
+  *)
+    printf 'unexpected docker command: %s\n' "$*" >&2
+    exit 3
+    ;;
+esac
+SH;
+        file_put_contents($bin . '/docker', str_replace('__ATTEMPTS__', $attempts, $docker));
+        chmod($bin . '/docker', 0700);
+
+        try {
+            $path = getenv('PATH');
+            self::assertIsString($path);
+            $process = self::newProcess(
+                [
+                    PHP_BINARY,
+                    $this->psalm,
+                    'online',
+                    '--repo=' . $repository,
+                    '--out=' . $workspace . '/output',
+                    '--no-fix',
+                    '--no-progress',
+                ],
+                dirname($this->psalm),
+                ['PATH' => $bin . ':' . $path, ...self::agentEnvVarsToUnset()],
+            );
+            $process->mustRun();
+
+            $runs = glob($workspace . '/output/runs/*/run.json');
+            self::assertIsArray($runs);
+            self::assertCount(1, $runs);
+            /** @var mixed $report */
+            $report = json_decode((string) file_get_contents($runs[0]), true, 512, JSON_THROW_ON_ERROR);
+            self::assertIsArray($report);
+            $findings = $report['findings'] ?? null;
+            self::assertIsArray($findings);
+            self::assertCount(3, $findings);
+            self::assertSame(1, $report['summary']['operational_failures'] ?? null);
+            self::assertSame(1, $report['summary']['verification_failures'] ?? null);
+            self::assertCount(2, array_filter(
+                $findings,
+                static fn(mixed $finding): bool => is_array($finding)
+                    && ($finding['verification']['reason_code'] ?? null)
+                        === 'verify/cached-repository-stack-failure',
+            ));
+            $dockerRuns = file($attempts, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+            self::assertIsArray($dockerRuns);
+            self::assertCount(1, $dockerRuns);
+        } finally {
+            $filesystem->remove($workspace);
+        }
     }
 
     public function testOnlineControlChangesCapacityAndClosesSilentClients(): void
@@ -1909,6 +2042,10 @@ PHP);
         $result = $this->runOnlineStackFixture('missing-port');
 
         self::assertStringContainsString(
+            '"command":["docker","build","--pull","--force-rm","--tag","psalm-online-project:',
+            $result['events'],
+        );
+        self::assertStringContainsString(
             '"command":["docker","image","rm","-f","psalm-online-project:',
             $result['events'],
         );
@@ -1983,6 +2120,29 @@ PHP);
         $declaredFailure = $stack['declared_launch_failure'] ?? null;
         self::assertIsString($declaredFailure);
         self::assertStringContainsString('stopped during startup', $declaredFailure);
+    }
+
+    public function testOnlineFixesTracedHtmlWhenComposerDependenciesCannotBeInstalled(): void
+    {
+        $result = $this->runOnlineStackFixture('traced-html-composer-failure');
+        $finding = $result['finding'];
+
+        self::assertSame('TaintedHtml', $finding['issue_type'] ?? null);
+        self::assertTrue($finding['verification']['exploited'] ?? false);
+        self::assertTrue($finding['fix']['proven'] ?? false);
+        self::assertSame('html-debug-output-escape-v1', $finding['fix']['operator'] ?? null);
+        $patch = $finding['fix']['patch'] ?? null;
+        self::assertIsString($patch);
+        self::assertStringContainsString('ob_start()', $patch);
+        self::assertStringContainsString('htmlspecialchars', $patch);
+        $stack = $finding['verification']['stack'] ?? null;
+        self::assertIsArray($stack);
+        self::assertSame('php-project-adapter', $stack['strategy'] ?? null);
+        self::assertStringContainsString(
+            'composer install exited',
+            (string) ($stack['generated_dependency_install_failure'] ?? ''),
+        );
+        self::assertSame(1, substr_count($result['events'], 'composer install --no-interaction'));
     }
 
     /** @param list<array<array-key, mixed>> $findings */

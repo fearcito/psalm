@@ -31,6 +31,8 @@ final class PsalmOnlineDashboard
     private int $exploits = 0;
     private int $fixes = 0;
     private int $failures = 0;
+    private int $repositoryFailures = 0;
+    private int $verificationFailures = 0;
     private int $timeouts = 0;
     private int $deterministicDone = 0;
     private int $sonnetDone = 0;
@@ -173,7 +175,23 @@ final class PsalmOnlineDashboard
             $this->findings = self::integer($event, 'findings', $this->findings);
             $this->exploits = self::integer($event, 'exploits', $this->exploits);
             $this->fixes = self::integer($event, 'proven_fixes', $this->fixes);
-            $this->failures = self::integer($event, 'failures', $this->failures);
+            $this->repositoryFailures = max(
+                $this->repositoryFailures,
+                self::integer($event, 'repository_failures', $this->repositoryFailures),
+            );
+            $this->verificationFailures = max(
+                $this->verificationFailures,
+                self::integer($event, 'verification_failures', $this->verificationFailures),
+            );
+            $this->failures = max(
+                self::integer($event, 'failures', $this->failures),
+                $this->repositoryFailures + $this->verificationFailures,
+            );
+            return;
+        }
+        if ($name === 'diagnostic.recorded' && ($event['reason_code'] ?? null) === 'verify/failed') {
+            $this->verificationFailures++;
+            $this->failures = $this->repositoryFailures + $this->verificationFailures;
             return;
         }
         if ($name === 'repository.completed' || $name === 'repository.failed') {
@@ -189,7 +207,8 @@ final class PsalmOnlineDashboard
                 unset($this->active[$repository]);
             }
             if ($name === 'repository.failed') {
-                $this->failures++;
+                $this->repositoryFailures++;
+                $this->failures = $this->repositoryFailures + $this->verificationFailures;
                 $this->activity('FAILED · ' . ($repository ?? 'unknown repository'));
             }
             return;
@@ -466,8 +485,9 @@ final class PsalmOnlineDashboard
                 $this->exploits > 0
                     ? number_format(100 * $this->fixes / $this->exploits, 1) . '% yield'
                     : '—'], [52, 20, 28], $rightWidth - 2),
-            self::columns(['Operational failures', number_format($this->failures),
-                $this->timeouts . ' timeouts'], [52, 20, 28], $rightWidth - 2),
+            self::columns(['Operational v/r/t', number_format($this->failures),
+                $this->verificationFailures . ' / ' . $this->repositoryFailures . ' / '
+                    . $this->timeouts], [52, 20, 28], $rightWidth - 2),
         ], $rightWidth, 8);
         return self::sideBySide($lanePanel, $outcomePanel);
     }
@@ -685,7 +705,7 @@ final class PsalmOnlineDashboard
             $screen,
         ) ?? $screen;
         $screen = preg_replace_callback(
-            '/(Operational failures\s+)([1-9][0-9,]*)/',
+            '/(Operational (?:failures|v\/r\/t)\s+)([1-9][0-9,]*)/',
             /** @param array<array-key, string> $match */
             static fn(array $match): string => ($match[1] ?? '') . "\033[1;31m" . ($match[2] ?? '') . $reset,
             $screen,

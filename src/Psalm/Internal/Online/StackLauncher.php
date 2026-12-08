@@ -81,6 +81,9 @@ final class StackLauncher
     private readonly LocalMutex $runtimeImageMutex;
     private readonly LocalMutex $browserImageMutex;
 
+    /** @var array<string, string> */
+    private array $dependencyInstallFailures = [];
+
     public function __construct(
         private readonly ProcessRunner $processRunner,
         private readonly int $buildTimeout,
@@ -268,6 +271,13 @@ final class StackLauncher
                     );
                 } catch (Throwable) {
                 }
+            }
+            if ($e instanceof RuntimeException
+                && !$e instanceof RunDeadlineReached
+                && !$e instanceof RunInterrupted
+                && !$e instanceof RepositoryStackUnavailable
+            ) {
+                throw new RepositoryStackUnavailable($e->getMessage(), 0, $e);
             }
             throw $e;
         }
@@ -514,7 +524,10 @@ JS;
         $context = dirname($dockerfile);
         $image = 'psalm-online-project:' . $suffix;
         $name = 'psalm-online-project-' . $suffix;
-        $this->built(['docker', 'build', '--force-rm', '--tag', $image, '--file', $dockerfile, $context], $root);
+        $this->built(
+            ['docker', 'build', '--pull', '--force-rm', '--tag', $image, '--file', $dockerfile, $context],
+            $root,
+        );
         $cleanup = [
             ['docker', 'rm', '-f', $name],
             ['docker', 'image', 'rm', '-f', $image],
@@ -576,6 +589,11 @@ JS;
         $name = 'psalm-online-php-project-' . $suffix;
         $initializer = 'psalm-online-php-initialize-' . $suffix;
         $workspace = 'psalm-online-php-workspace-' . $suffix;
+        $dependencyFailure = $proofDirectory . DIRECTORY_SEPARATOR . 'generated-dependency-install-failure.txt';
+        $knownDependencyFailure = $this->dependencyInstallFailures[$root] ?? null;
+        if ($knownDependencyFailure !== null) {
+            file_put_contents($dependencyFailure, $knownDependencyFailure);
+        }
         $this->checked(['docker', 'volume', 'create', $workspace], $root, $this->launchTimeout);
         $cleanup = [
             ['docker', 'rm', '-f', $initializer],
@@ -584,7 +602,16 @@ JS;
             ...$cleanup,
         ];
         $this->checked(
-            self::phpProjectInitializer($initializer, $network, $root, $workspace, $runtimeImage, $phpVersion),
+            self::phpProjectInitializer(
+                $initializer,
+                $network,
+                $root,
+                $proofDirectory,
+                $workspace,
+                $runtimeImage,
+                $phpVersion,
+                $knownDependencyFailure === null,
+            ),
             $root,
             $this->buildTimeout,
         );
@@ -608,6 +635,14 @@ JS;
         );
         $published = $this->containerPort($name, 8080, $root);
         $this->requireStableContainer($name, $root);
+        $dependencyMetadata = [];
+        if (is_file($dependencyFailure)) {
+            $failure = file_get_contents($dependencyFailure);
+            if (is_string($failure) && trim($failure) !== '') {
+                $this->dependencyInstallFailures[$root] = $failure;
+                $dependencyMetadata['generated_dependency_install_failure'] = self::failureSummary($failure);
+            }
+        }
 
         return new RunningStack(
             $this->processRunner,
@@ -620,6 +655,7 @@ JS;
                 'browser_host' => $name,
                 'php_version' => $phpVersion,
                 'runtime_image' => $runtimeImage,
+                ...$dependencyMetadata,
                 ...$fallback,
             ],
             $cleanup,
@@ -699,15 +735,21 @@ JS;
         string $name,
         string $network,
         string $root,
+        string $proofDirectory,
         string $workspace,
         string $runtimeImage,
         string $phpVersion,
+        bool $installDependencies,
     ): array {
-        $composer = $phpVersion === '5.6'
+        $composer = $phpVersion === '5.6' || !$installDependencies
             ? ''
-            : 'if [ -f composer.json ]; then '
+            : 'if [ -f composer.json ] && [ ! -f vendor/autoload.php ]; then '
                 . 'git config --global --add safe.directory /var/www/html; '
-                . 'composer install --no-interaction --prefer-dist --no-progress; '
+                . 'if composer install --no-interaction --prefer-dist --no-progress; then :; else '
+                . 'status=$?; rm -rf vendor; '
+                . 'printf "composer install exited %s\\n" "$status" '
+                . '> /psalm-online-proof/generated-dependency-install-failure.txt; '
+                . 'fi; '
                 . 'fi; ';
         $initialize = 'set -eu; cp -R /source/. /var/www/html/; rm -rf /var/www/html/.git; '
             . 'cd /var/www/html; ' . $composer . 'chown -R www-data:www-data /var/www/html';
@@ -720,6 +762,7 @@ JS;
             '--security-opt', 'no-new-privileges',
             '--pids-limit', '256', '--memory', '2g', '--cpus', '2',
             '--volume', $root . ':/source:ro',
+            '--volume', $proofDirectory . ':/psalm-online-proof:rw',
             '--volume', $workspace . ':/var/www/html:rw',
             $runtimeImage,
             'sh', '-c', $initialize,

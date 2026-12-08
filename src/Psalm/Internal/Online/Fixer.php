@@ -20,6 +20,7 @@ use function preg_quote;
 use function preg_replace;
 use function preg_split;
 use function str_contains;
+use function str_ends_with;
 use function str_replace;
 use function str_starts_with;
 use function strlen;
@@ -82,6 +83,10 @@ final class Fixer
             }
 
             return self::fixTracedShellArgument($finding, $lines, $index, $expression);
+        }
+
+        if ($issue_type === 'TaintedHtml') {
+            return self::fixHtmlOutput($finding, $lines, $index, $line, $expression);
         }
 
         if ($issue_type === 'TaintedInclude') {
@@ -218,6 +223,83 @@ final class Fixer
     {
         $length = strlen($line) - strlen(ltrim($line));
         return substr($line, 0, $length);
+    }
+
+    /**
+     * @param array<string, mixed> $finding
+     * @param list<string> $lines
+     * @return array{operator: string, code: string}|null
+     * @psalm-pure
+     */
+    private static function fixHtmlOutput(
+        array $finding,
+        array $lines,
+        int $index,
+        string $line,
+        string $sourceExpression,
+    ): ?array {
+        if (str_contains($line, 'htmlspecialchars(')) {
+            return null;
+        }
+        $sinkExpression = self::htmlSinkExpression($finding, $line, $sourceExpression);
+        if ($sinkExpression === null) {
+            return null;
+        }
+        $indent = self::indent($line);
+        $newline = str_ends_with($line, "\r\n") ? "\r\n" : "\n";
+        if (preg_match('/^\s*(?:\\\\)?var_dump\s*\(/i', $line) === 1) {
+            $statement = str_ends_with($line, "\n") ? $line : $line . $newline;
+            array_splice($lines, $index, 1, [
+                $indent . 'ob_start();' . $newline,
+                $statement,
+                $indent . "echo htmlspecialchars((string) ob_get_clean(), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');"
+                    . $newline,
+            ]);
+            return ['operator' => 'html-debug-output-escape-v1', 'code' => implode('', $lines)];
+        }
+        if (preg_match('/\b(?:echo|print)\b/i', $line) !== 1) {
+            return null;
+        }
+        $escaped = "htmlspecialchars((string) " . $sinkExpression
+            . ", ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8')";
+        $lines[$index] = str_replace($sinkExpression, $escaped, $line);
+        return ['operator' => 'html-output-escape-v1', 'code' => implode('', $lines)];
+    }
+
+    /**
+     * @param array<string, mixed> $finding
+     * @psalm-pure
+     */
+    private static function htmlSinkExpression(
+        array $finding,
+        string $line,
+        string $sourceExpression,
+    ): ?string {
+        if (is_array($finding['static'] ?? null)
+            && is_string($finding['static']['selected_text'] ?? null)
+            && str_contains($line, $finding['static']['selected_text'])
+        ) {
+            return $finding['static']['selected_text'];
+        }
+        if (str_contains($line, $sourceExpression)) {
+            return $sourceExpression;
+        }
+        $trace = $finding['trace'] ?? null;
+        if (!is_array($trace)) {
+            return null;
+        }
+        for ($traceIndex = count($trace) - 1; $traceIndex >= 0; $traceIndex--) {
+            $node = $trace[$traceIndex] ?? null;
+            if (!is_array($node)
+                || !is_string($node['label'] ?? null)
+                || !str_starts_with($node['label'], '$')
+                || !str_contains($line, $node['label'])
+            ) {
+                continue;
+            }
+            return $node['label'];
+        }
+        return null;
     }
 
     /** @psalm-pure */

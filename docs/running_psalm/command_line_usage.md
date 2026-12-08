@@ -85,15 +85,19 @@ and discovered repositories cannot supply Compose privileges, host mounts, names
 Psalm ignores their Compose file and uses a constrained Dockerfile or generated PHP adapter instead. If there is no
 usable declared image, Psalm generates an Apache container on the newest PHP version that still has every core
 function the code calls (5.6 for `mysql_*()`, 7.4 for `each()`). The stack's `strategy` says which one ran.
-When `composer.json` requires PHP, the generated runtime uses the newest supported release that satisfies it.
+When `composer.json` requires PHP, the generated runtime uses the newest supported release that satisfies it. If
+Composer cannot install the declared dependencies, Psalm records the failure in the proof and still starts the
+generated stack so self-contained endpoints can be verified. A stack failure is attempted once per repository;
+later findings reference its diagnostic instead of repeating the same build.
 
 Runtime verification covers OS command execution (`TaintedShell`), attacker-controlled callables
 (`TaintedCallable`), PHP code injection (`TaintedEval`), local file inclusion (`TaintedInclude`), SSRF
 (`TaintedSSRF`), filesystem access (`TaintedFile`), SQL and NoSQL injection (`TaintedSql`, `TaintedNosql`), three
 XSS contexts (`TaintedHtml`, `TaintedHtmlAttribute`, `TaintedUrlScheme`), and PHP object injection
 (`TaintedUnserialize`). SQL and NoSQL verdicts require a stable attack/control differential; XSS verdicts require a
-nonce-bound callback from an isolated browser. The first deterministic fix operators cover the original four
-families. A fix is marked `proven` only after the exploit/fix/restore proof sandwich passes. `--satori-sync` creates
+nonce-bound callback from an isolated browser. Deterministic fixes include HTML text escaping, including traced
+`var_dump()` output, in addition to the original command, callable, include, and SSRF operators. A fix is marked
+`proven` only after the exploit/fix/restore proof sandwich passes. `--satori-sync` creates
 private Satori issues only for findings that have both a reproduced exploit and a proven fix. Synchronization is
 idempotent for a repository, revision, evidence fingerprint, and patch. Use `psalm online --help` for all options.
 

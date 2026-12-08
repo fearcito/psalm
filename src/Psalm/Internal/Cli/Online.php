@@ -17,6 +17,7 @@ use Psalm\Internal\Online\Options;
 use Psalm\Internal\Online\ProcessRunner;
 use Psalm\Internal\Online\PublicReport;
 use Psalm\Internal\Online\RepositoryManager;
+use Psalm\Internal\Online\RepositoryStackUnavailable;
 use Psalm\Internal\Online\ResourceMonitor;
 use Psalm\Internal\Online\RunDeadlineReached;
 use Psalm\Internal\Online\RunInterrupted;
@@ -63,6 +64,7 @@ use function preg_match;
 use function random_bytes;
 use function realpath;
 use function str_starts_with;
+use function strlen;
 use function substr;
 use function trim;
 
@@ -346,7 +348,8 @@ final class Online
         $completedFindings = 0;
         $completedExploits = 0;
         $completedFixes = 0;
-        $completedFailures = 0;
+        $completedRepositoryFailures = 0;
+        $completedVerificationFailures = 0;
         $sonnetEnabled = $options->parallelSonnet > 0
             && ($options->sonnetExplicitTargets
                 || ($options->repositories === [] && $options->repositoriesFile === null));
@@ -362,6 +365,14 @@ final class Online
         if ($sonnetSlots !== null) {
             $semaphores['sonnet'] = $sonnetSlots;
         }
+        $recorder->installFailureHandlers(
+            static function (int $signal) use ($processRunner, $semaphores): void {
+                $processRunner->stopAll($signal);
+                foreach ($semaphores as $semaphore) {
+                    $semaphore->interrupt($signal);
+                }
+            },
+        );
         $control = OnlineControl::listen($runDirectory, $semaphores, $recorder);
         $resources = new ResourceMonitor(
             $recorder,
@@ -584,7 +595,7 @@ final class Online
                     $completed[$index] = $result;
                     $completedRepositories++;
                     $completedFindings += count($result['findings']);
-                    $completedFailures += count($result['repository_errors']);
+                    $completedRepositoryFailures += count($result['repository_errors']);
                     foreach ($result['findings'] as $finding) {
                         $verification = is_array($finding['verification'] ?? null)
                             ? $finding['verification']
@@ -592,7 +603,9 @@ final class Online
                         $fix = is_array($finding['fix'] ?? null) ? $finding['fix'] : [];
                         $completedExploits += ($verification['exploited'] ?? false) === true ? 1 : 0;
                         $completedFixes += ($fix['proven'] ?? false) === true ? 1 : 0;
+                        $completedVerificationFailures += is_string($finding['diagnostic_id'] ?? null) ? 1 : 0;
                     }
+                    $completedFailures = $completedRepositoryFailures + $completedVerificationFailures;
                     $summary = [
                         'repositories_completed' => $completedRepositories,
                         'repositories_total' => count($targets),
@@ -601,6 +614,8 @@ final class Online
                         'exploits' => $completedExploits,
                         'proven_fixes' => $completedFixes,
                         'failures' => $completedFailures,
+                        'repository_failures' => $completedRepositoryFailures,
+                        'verification_failures' => $completedVerificationFailures,
                     ];
                     $recorder->event('run.progress_summary', $summary);
                     self::progress(
@@ -897,6 +912,7 @@ final class Online
         ?SonnetPlanner $sonnetPlanner,
     ): array {
         $findings = [];
+        $repositoryStackFailureDiagnostic = null;
         $laneLock = null;
         $dockerLock = null;
         try {
@@ -934,7 +950,16 @@ final class Online
                     $options,
                     $recorder,
                     $localTarget,
+                    $repositoryStackFailureDiagnostic,
                 );
+                $verification = is_array($processed['verification'] ?? null)
+                    ? $processed['verification']
+                    : [];
+                if (($verification['repository_stack_failure'] ?? false) === true
+                    && is_string($processed['diagnostic_id'] ?? null)
+                ) {
+                    $repositoryStackFailureDiagnostic = $processed['diagnostic_id'];
+                }
                 $evolution->observe($processed);
                 $findings[] = $processed;
                 $recorder->event('finding.persisted', [
@@ -976,6 +1001,7 @@ final class Online
         Options $options,
         RunRecorder $recorder,
         bool $allowDeclaredCompose,
+        ?string $repositoryStackFailureDiagnostic,
     ): array {
         $finding['repository'] = $repository;
         if ($revision !== null) {
@@ -985,6 +1011,31 @@ final class Online
         $findingArtifacts = $artifacts . DIRECTORY_SEPARATOR . substr(hash('sha256', $repository), 0, 16)
             . DIRECTORY_SEPARATOR . $fingerprint;
         RepositoryManager::makeDirectory($findingArtifacts);
+
+        if ($repositoryStackFailureDiagnostic !== null) {
+            $finding['verification'] = [
+                'exploited' => false,
+                'causal_effect_observed' => false,
+                'benign_control_passed' => false,
+                'supported' => true,
+                'skipped' => true,
+                'reason' => 'repository-stack-unavailable',
+                'reason_code' => 'verify/cached-repository-stack-failure',
+                'diagnostic_id' => $repositoryStackFailureDiagnostic,
+            ];
+            $finding['fix'] = [
+                'available' => false,
+                'proven' => false,
+                'reason' => 'verification-skipped',
+            ];
+            $recorder->event('finding.original_verification.skipped', [
+                'repository' => $repository,
+                'finding' => $fingerprint,
+                'reason_code' => 'verify/cached-repository-stack-failure',
+                'diagnostic_id' => $repositoryStackFailureDiagnostic,
+            ]);
+            return self::persistFinding($findingArtifacts, $finding);
+        }
 
         $file = null;
         $original = null;
@@ -1178,13 +1229,15 @@ final class Online
             $diagnostic = $recorder->diagnostic($e, 'verify/failed');
             $finding['diagnostic_id'] = $diagnostic['id'];
             if (str_starts_with($e->getMessage(), 'operational-failure:')) {
+                $reason = self::boundedMessage($e->getMessage());
                 $finding['verification'] = [
                     'exploited' => false,
                     'causal_effect_observed' => false,
                     'benign_control_passed' => false,
                     'supported' => true,
                     'operational_failure' => true,
-                    'reason' => $e->getMessage(),
+                    'repository_stack_failure' => $e instanceof RepositoryStackUnavailable,
+                    'reason' => $reason,
                     'reason_code' => 'verify/operational-failure',
                 ];
                 $finding['fix'] = [
@@ -1193,10 +1246,20 @@ final class Online
                     'reason' => 'verification-operational-failure',
                 ];
             } else {
-                $finding['error'] = $e->getMessage();
+                $finding['error'] = self::boundedMessage($e->getMessage());
             }
             return self::persistFinding($findingArtifacts, $finding);
         }
+    }
+
+    /** @psalm-pure */
+    private static function boundedMessage(string $message): string
+    {
+        if (strlen($message) <= 4_000) {
+            return $message;
+        }
+
+        return substr($message, 0, 2_000) . '\n… [truncated; see diagnostic] …\n' . substr($message, -1_900);
     }
 
     /**
@@ -1278,6 +1341,10 @@ final class Online
             $findings,
             static fn(array $finding): bool => ($finding['verification']['operational_failure'] ?? false) === true,
         ));
+        $verificationFailures = count(array_filter(
+            $findings,
+            static fn(array $finding): bool => is_string($finding['diagnostic_id'] ?? null),
+        ));
 
         $document = [
             'schema' => 'psalm-online/v1',
@@ -1294,6 +1361,8 @@ final class Online
                 'exploited' => $exploited,
                 'proven_fixes' => $fixed,
                 'operational_failures' => $operationalFailures,
+                'verification_failures' => $verificationFailures,
+                'repository_failures' => count($repositoryErrors),
                 'families' => $families,
             ],
             'repository_errors' => $repositoryErrors,

@@ -21,6 +21,7 @@ final class AdjustableSemaphore implements Semaphore
     use ForbidSerialization;
 
     private int $locks = 0;
+    private ?int $interruptedSignal = null;
 
     /** @var SplQueue<Suspension> */
     private readonly SplQueue $waiting;
@@ -37,6 +38,9 @@ final class AdjustableSemaphore implements Semaphore
     #[Override]
     public function acquire(): Lock
     {
+        if ($this->interruptedSignal !== null) {
+            throw new RunInterrupted($this->interruptedSignal);
+        }
         if ($this->locks < $this->limit) {
             $this->locks++;
             return $this->createLock();
@@ -48,6 +52,14 @@ final class AdjustableSemaphore implements Semaphore
             throw new ValueError('The semaphore resumed without a lock');
         }
         return $lock;
+    }
+
+    public function interrupt(int $signal): void
+    {
+        $this->interruptedSignal = $signal;
+        while (!$this->waiting->isEmpty()) {
+            $this->waiting->dequeue()->throw(new RunInterrupted($signal));
+        }
     }
 
     public function setLimit(int $limit): void
@@ -72,6 +84,9 @@ final class AdjustableSemaphore implements Semaphore
 
     private function resumeWaiting(): void
     {
+        if ($this->interruptedSignal !== null) {
+            return;
+        }
         while ($this->locks < $this->limit && !$this->waiting->isEmpty()) {
             $this->locks++;
             $suspension = $this->waiting->dequeue();
