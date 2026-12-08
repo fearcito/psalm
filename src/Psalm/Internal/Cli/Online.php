@@ -1653,6 +1653,14 @@ final class Online
                         'limit' => $attemptLimit,
                     ]);
                 }
+                if (($verificationSkipReasonCode !== null || $repositoryStackFailureDiagnostic !== null)
+                    && $dockerLock !== null
+                ) {
+                    $dockerLock->release();
+                    $dockerLock = null;
+                    $laneLock?->release();
+                    $laneLock = null;
+                }
                 $recorder->event('finding.started', [
                     'repository' => $target,
                     'finding' => $fingerprint,
