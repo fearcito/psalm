@@ -52,6 +52,7 @@ use function getenv;
 use function gmdate;
 use function hash;
 use function is_array;
+use function is_dir;
 use function is_file;
 use function is_string;
 use function json_encode;
@@ -193,10 +194,13 @@ final class Online
             $diagnostics = $recorder->diagnostics();
             $attemptedTargets = $state['attempted_targets'];
             $deadlineReached = $state['deadline_reached'];
+            $resourceExhausted = $state['resource_exhausted'];
 
-            $status = $deadlineReached || $runWindow?->expired() === true
-                ? 'deadline-reached'
-                : ($repositoryErrors === [] ? 'completed' : 'completed-with-errors');
+            $status = $resourceExhausted
+                ? 'resource-exhausted'
+                : ($deadlineReached || $runWindow?->expired() === true
+                    ? 'deadline-reached'
+                    : ($repositoryErrors === [] ? 'completed' : 'completed-with-errors'));
             $document = self::document(
                 $runDirectory,
                 $attemptedTargets,
@@ -209,7 +213,7 @@ final class Online
                 $diagnostics,
                 $run,
             );
-            if ($options->satoriSync && !$deadlineReached) {
+            if ($options->satoriSync && !$deadlineReached && !$resourceExhausted) {
                 self::progress($options, 'synchronizing verified findings to Satori');
                 try {
                     $document['satori'] = (new SatoriSynchronizer($processRunner))->synchronize(
@@ -223,19 +227,25 @@ final class Online
                     self::progress($options, 'run deadline reached while synchronizing to Satori');
                 }
             } elseif ($options->satoriSync) {
-                $document['satori'] = ['skipped' => true, 'reason' => 'run-deadline-reached'];
+                $document['satori'] = [
+                    'skipped' => true,
+                    'reason' => $resourceExhausted ? 'run-resource-exhausted' : 'run-deadline-reached',
+                ];
             }
             if ($runWindow !== null) {
                 $document['run_window'] = $runWindow->metadata();
                 $document['run_window']['deadline_reached'] = $deadlineReached || $runWindow->expired();
             }
-            $status = $deadlineReached || $runWindow?->expired() === true
-                ? 'deadline-reached'
-                : ($repositoryErrors === [] ? 'completed' : 'completed-with-errors');
+            $status = $resourceExhausted
+                ? 'resource-exhausted'
+                : ($deadlineReached || $runWindow?->expired() === true
+                    ? 'deadline-reached'
+                    : ($repositoryErrors === [] ? 'completed' : 'completed-with-errors'));
             $document['status'] = $status;
             $run['finished_at'] = gmdate('Y-m-d\TH:i:s\Z');
             $run['duration_ms'] = $recorder->elapsedMilliseconds();
             $run['outcome_reason_code'] = match ($status) {
+                'resource-exhausted' => 'run/low-disk-space',
                 'deadline-reached' => 'run/deadline-reached',
                 'completed-with-errors' => 'run/repository-errors',
                 default => null,
@@ -283,7 +293,8 @@ final class Online
      *     findings: list<array<string, mixed>>,
      *     repository_errors: list<array<string, mixed>>,
      *     repository_runs: list<array<string, mixed>>,
-     *     deadline_reached: bool
+     *     deadline_reached: bool,
+     *     resource_exhausted: bool
      * }
      */
     private static function runRepositories(
@@ -327,6 +338,7 @@ final class Online
         $active = [];
         $attemptedTargets = [];
         $deadlineReached = false;
+        $resourceExhausted = false;
         $drainingReported = false;
         $next = 0;
         $sonnetQueued = 0;
@@ -351,7 +363,12 @@ final class Online
             $semaphores['sonnet'] = $sonnetSlots;
         }
         $control = OnlineControl::listen($runDirectory, $semaphores, $recorder);
-        $resources = new ResourceMonitor($recorder, $control->limits(...));
+        $resources = new ResourceMonitor(
+            $recorder,
+            $control->limits(...),
+            $runDirectory,
+            $options->minFreeDiskGb * 1_073_741_824,
+        );
         $resources->start();
         $sonnetPlanner = $sonnetEnabled
             ? new SonnetPlanner($processRunner, $options->sonnetModel, $options->sonnetTimeout, $recorder)
@@ -508,6 +525,7 @@ final class Online
                         $sonnetPlanner,
                     );
                 } finally {
+                    self::removeCheckout($checkouts, $target, $recorder);
                     if ($lane === 'sonnet') {
                         $sonnetQueued--;
                     }
@@ -517,7 +535,24 @@ final class Online
 
         try {
             while ($next < count($targets) || $active !== []) {
-                while ($next < count($targets) && count($active) < $options->maxCheckouts && !$deadlineReached) {
+                while ($next < count($targets)
+                    && count($active) < $options->maxCheckouts
+                    && !$deadlineReached
+                    && !$resourceExhausted
+                ) {
+                    if (!$resources->hasDiskCapacity()) {
+                        $resourceExhausted = true;
+                        $recorder->event('run.resource_exhausted', [
+                            'reason_code' => 'run/low-disk-space',
+                            'minimum_free_disk_gb' => $options->minFreeDiskGb,
+                        ]);
+                        self::progress(
+                            $options,
+                            'free disk fell below ' . $options->minFreeDiskGb
+                                . ' GiB; draining active repositories without admitting new work',
+                        );
+                        break;
+                    }
                     if ($runWindow?->expired()) {
                         $deadlineReached = true;
                         $recorder->event('run.deadline_reached', ['reason_code' => 'run/deadline-reached']);
@@ -608,6 +643,7 @@ final class Online
             'repository_errors' => $repositoryErrors,
             'repository_runs' => $repositoryRuns,
             'deadline_reached' => $deadlineReached,
+            'resource_exhausted' => $resourceExhausted,
         ];
     }
 
@@ -810,6 +846,21 @@ final class Online
             'repository_errors' => $repositoryErrors,
             'deadline_reached' => false,
         ];
+    }
+
+    private static function removeCheckout(
+        string $checkouts,
+        string $repository,
+        RunRecorder $recorder,
+    ): void {
+        $checkout = RepositoryManager::checkoutPath($repository, $checkouts);
+        if (!is_dir($checkout)) {
+            return;
+        }
+        RepositoryManager::remove($checkout);
+        $recorder->event('repository.checkout_removed', [
+            'repository' => $repository,
+        ]);
     }
 
     /**
@@ -1330,6 +1381,7 @@ final class Online
             'parallel_sonnet' => $options->parallelSonnet,
             'parallel_docker' => $options->parallelDocker,
             'max_checkouts' => $options->maxCheckouts,
+            'minimum_free_disk_gb' => $options->minFreeDiskGb,
             'sonnet_model' => $options->sonnetModel,
             'sonnet_timeout_seconds' => $options->sonnetTimeout,
             'sonnet_explicit_targets' => $options->sonnetExplicitTargets,
@@ -1417,6 +1469,7 @@ Options:
   --parallel-sonnet=N      Sonnet-assisted verification lanes; 0 disables them (default: 2)
   --parallel-docker=N      Shared verification-session ceiling (default: 12)
   --max-checkouts=N        Admitted repositories in flight (default: 24)
+  --min-free-disk-gb=N     Drain without new admissions below this free space (default: 50)
   --sonnet-model=MODEL     Claude model used only for ranking/request hints (default: claude-sonnet-5-5)
   --sonnet-timeout=SECONDS Timeout for one ranking request (default: 120)
   --sonnet-explicit-targets  Allow Sonnet to receive source from explicitly supplied targets
@@ -1430,8 +1483,8 @@ Options:
   --no-progress            Emit only the final psalm-online/v1 JSON document
   -h, --help               Show this help
 
-Supported verified families: OS command execution, code execution through attacker-controlled callables,
-local file inclusion, and server-side request forgery.
+Supported verified families include command and PHP code execution, local file inclusion, path traversal, SSRF,
+SQL and NoSQL injection, cross-site scripting, unsafe deserialization, and attacker-controlled callables.
 HELP;
     }
 }

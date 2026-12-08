@@ -32,7 +32,10 @@ file. A terminal state other than `completed` exits nonzero, including repositor
 
 Use `--run-minutes=N --run-drain-minutes=M` for a bounded discovery pass. The total includes the drain window; Psalm
 stops admitting repositories when `M` minutes remain, finishes admitted work, and caps child processes at the hard
-deadline. The JSON lists targets that were discovered but not admitted. The production defaults are
+deadline. `--min-free-disk-gb=N` closes admission and drains active repositories if free disk reaches the configured
+reserve. Completed checkouts and generated PHP workspace volumes are removed; the report retains the target,
+revision, traces, proofs, process logs, and diagnostics needed to reproduce them. The JSON lists targets that were
+discovered but not admitted. The production defaults are
 `--static-parallel=2`, `--parallel-deterministic=10`, `--parallel-sonnet=2`, `--parallel-docker=12`, and
 `--max-checkouts=24`. Sonnet only ranks findings and proposes bounded GET/POST request shapes; deterministic payloads,
 sink instrumentation, oracles, and controls decide every result. Set `--parallel-sonnet=0` to disable that lane.

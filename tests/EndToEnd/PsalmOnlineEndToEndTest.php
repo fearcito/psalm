@@ -78,6 +78,7 @@ use const FILE_SKIP_EMPTY_LINES;
 use const GLOB_ONLYDIR;
 use const JSON_THROW_ON_ERROR;
 use const PHP_BINARY;
+use const PHP_INT_MAX;
 use const PHP_OS_FAMILY;
 use const SIGINT;
 use const SIGKILL;
@@ -133,6 +134,7 @@ final class PsalmOnlineEndToEndTest extends TestCase
             '--run-minutes=60',
             '--run-drain-minutes',
             '45',
+            '--min-free-disk-gb=80',
             '--discovery-slices=7',
             '--limit=7',
         ]);
@@ -143,6 +145,7 @@ final class PsalmOnlineEndToEndTest extends TestCase
         self::assertSame(2, $options->parallelSonnet);
         self::assertSame(12, $options->parallelDocker);
         self::assertSame(24, $options->maxCheckouts);
+        self::assertSame(80, $options->minFreeDiskGb);
         self::assertFalse($options->sonnetExplicitTargets);
         self::assertSame(7, $options->discoverySlices);
 
@@ -161,6 +164,50 @@ final class PsalmOnlineEndToEndTest extends TestCase
             '--parallel-sonnet=3',
             '--parallel-docker=12',
         ]);
+    }
+
+    public function testOnlineDrainsBeforeDiskReserveIsConsumed(): void
+    {
+        $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnlineDiskGuard-' . bin2hex(random_bytes(8));
+        $source = $workspace . DIRECTORY_SEPARATOR . 'source';
+        $output = $workspace . DIRECTORY_SEPARATOR . 'output';
+        $filesystem = new Filesystem();
+        $filesystem->mkdir($source);
+
+        try {
+            $process = self::newProcess(
+                [
+                    PHP_BINARY,
+                    $this->psalm,
+                    'online',
+                    '--repo=' . $source,
+                    '--out=' . $output,
+                    '--static-only',
+                    '--min-free-disk-gb=1000000',
+                    '--no-progress',
+                ],
+                dirname($this->psalm),
+                self::agentEnvVarsToUnset(),
+            );
+            $process->run();
+            self::assertSame(1, $process->getExitCode(), $process->getErrorOutput());
+            /** @var mixed $decoded */
+            $decoded = json_decode($process->getOutput(), true, 512, JSON_THROW_ON_ERROR);
+            self::assertIsArray($decoded);
+            self::assertSame('resource-exhausted', $decoded['status'] ?? null);
+            self::assertSame('run/low-disk-space', $decoded['outcome_reason_code'] ?? null);
+            self::assertSame([], $decoded['repositories'] ?? null);
+            self::assertSame([$source], $decoded['not_admitted_repositories'] ?? null);
+
+            $runs = glob($output . '/runs/*');
+            self::assertIsArray($runs);
+            self::assertCount(1, $runs);
+            $events = file_get_contents($runs[0] . '/events.ndjson');
+            self::assertIsString($events);
+            self::assertStringContainsString('"event":"run.resource_exhausted"', $events);
+        } finally {
+            $filesystem->remove($workspace);
+        }
     }
 
     public function testOnlineDeduplicatesExactRepositoryTargets(): void
@@ -234,6 +281,10 @@ SH;
                 'event' => 'resources',
                 'cpu' => 0.78,
                 'memory' => 0.23,
+                'disk' => 0.54,
+                'disk_free_bytes' => 420 * 1_073_741_824,
+                'disk_total_bytes' => 916 * 1_073_741_824,
+                'disk_capacity_available' => true,
                 'limits' => ['static' => 6, 'deterministic' => 10, 'sonnet' => 2, 'docker' => 12],
             ],
             ['event' => 'discovery.finished', 'target_count' => 100],
@@ -269,6 +320,7 @@ SH;
             self::assertStringContainsString('Sonnet 5.5 dynamic', $result->stdout);
             self::assertStringContainsString('CPU 78%', $result->stdout);
             self::assertStringContainsString('RAM 23%', $result->stdout);
+            self::assertStringContainsString('Disk 420G free', $result->stdout);
             self::assertMatchesRegularExpression('/▶ Static analysis.*6 workers/', $result->stdout);
             self::assertMatchesRegularExpression('/Static findings\s+2/', $result->stdout);
             self::assertMatchesRegularExpression('/Runtime exploits\s+1/', $result->stdout);
@@ -354,6 +406,22 @@ SH;
         );
         self::assertNull(ResourceMonitor::cpuTimes('cpu incomplete'));
         self::assertNull(ResourceMonitor::memoryUsage('MemTotal: 0 kB'));
+        self::assertSame(0.75, ResourceMonitor::diskUsage(1_000.0, 250.0));
+        self::assertNull(ResourceMonitor::diskUsage(0.0, 0.0));
+
+        $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnlineResources-' . bin2hex(random_bytes(8));
+        $filesystem = new Filesystem();
+        $filesystem->mkdir($workspace);
+        try {
+            $recorder = new RunRecorder($workspace . '/run');
+            $limits = static fn(): array => [];
+            self::assertTrue((new ResourceMonitor($recorder, $limits, $workspace, 1))->hasDiskCapacity());
+            self::assertFalse(
+                (new ResourceMonitor($recorder, $limits, $workspace, PHP_INT_MAX))->hasDiskCapacity(),
+            );
+        } finally {
+            $filesystem->remove($workspace);
+        }
     }
 
     public function testOnlineEvolutionPromotesOnlyRuntimeProvenRecipesAcrossRuns(): void
@@ -1443,6 +1511,9 @@ PHP);
             $runs = glob($output . DIRECTORY_SEPARATOR . 'runs' . DIRECTORY_SEPARATOR . '*');
             self::assertIsArray($runs);
             self::assertCount(1, $runs);
+            $retainedCheckouts = glob($runs[0] . DIRECTORY_SEPARATOR . 'checkouts' . DIRECTORY_SEPARATOR . '*');
+            self::assertIsArray($retainedCheckouts);
+            self::assertSame([], $retainedCheckouts);
             $proofDirectories = glob(
                 $runs[0] . DIRECTORY_SEPARATOR . 'artifacts'
                     . DIRECTORY_SEPARATOR . '*' . DIRECTORY_SEPARATOR . '*'
@@ -1701,6 +1772,9 @@ PHP);
             $runs = glob($workspace . '/runs/runs/*');
             self::assertIsArray($runs);
             self::assertCount(1, $runs);
+            $checkouts = glob($runs[0] . '/checkouts/*');
+            self::assertIsArray($checkouts);
+            self::assertSame([], $checkouts);
             /** @var mixed $private */
             $private = json_decode(
                 (string) file_get_contents($runs[0] . '/run.json'),
@@ -1839,16 +1913,21 @@ PHP);
             $result['events'],
         );
         self::assertStringContainsString(
+            '"command":["docker","volume","create","psalm-online-php-workspace-',
+            $result['events'],
+        );
+        self::assertStringContainsString(
+            '"command":["docker","run","--rm","--name","psalm-online-php-initialize-',
+            $result['events'],
+        );
+        self::assertStringContainsString(
+            '"command":["docker","volume","rm","-f","psalm-online-php-workspace-',
+            $result['events'],
+        );
+        self::assertStringNotContainsString(
             '"command":["docker","build","--force-rm","--tag","psalm-online-php-project:',
             $result['events'],
         );
-        self::assertStringStartsWith('FROM psalm-online-php-runtime:', $result['dockerfile']);
-        self::assertStringNotContainsString('apt-get', $result['dockerfile']);
-        self::assertStringContainsString(
-            '"command":["docker","image","rm","-f","psalm-online-php-project:',
-            $result['events'],
-        );
-        self::assertStringNotContainsString('"--no-prune"', $result['events']);
         $finding = $result['finding'];
         self::assertTrue($finding['verification']['exploited'] ?? false);
         self::assertTrue($finding['fix']['proven'] ?? false);
@@ -1920,7 +1999,7 @@ PHP);
         return $output;
     }
 
-    /** @return array{finding: array<array-key, mixed>, events: string, dockerfile: string} */
+    /** @return array{finding: array<array-key, mixed>, events: string} */
     private function runOnlineStackFixture(string $name): array
     {
         $fixture = __DIR__ . '/../fixtures/PsalmOnlineStacks/' . $name;
@@ -1947,6 +2026,9 @@ PHP);
             $runs = glob($workspace . '/runs/runs/*');
             self::assertIsArray($runs);
             self::assertCount(1, $runs);
+            $checkouts = glob($runs[0] . '/checkouts/*');
+            self::assertIsArray($checkouts);
+            self::assertSame([], $checkouts);
             /** @var mixed $private */
             $private = json_decode(
                 (string) file_get_contents($runs[0] . '/run.json'),
@@ -1957,16 +2039,11 @@ PHP);
             self::assertIsArray($private);
             $events = file_get_contents($runs[0] . '/events.ndjson');
             self::assertIsString($events);
-            $dockerfiles = glob($runs[0] . '/artifacts/*/*/original/Dockerfile.php-project');
-            self::assertIsArray($dockerfiles);
-            self::assertCount(1, $dockerfiles);
-            $dockerfile = file_get_contents($dockerfiles[0]);
-            self::assertIsString($dockerfile);
             $findings = $private['findings'] ?? null;
             self::assertIsArray($findings);
             $finding = $findings[0] ?? null;
             self::assertIsArray($finding);
-            return ['finding' => $finding, 'events' => $events, 'dockerfile' => $dockerfile];
+            return ['finding' => $finding, 'events' => $events];
         } finally {
             $filesystem->remove($workspace);
         }

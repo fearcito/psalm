@@ -32,13 +32,14 @@ use function fileperms;
 use function getcwd;
 use function gmdate;
 use function hash;
+use function intdiv;
 use function is_array;
 use function is_dir;
 use function is_file;
 use function is_link;
 use function is_string;
-use function intdiv;
 use function json_decode;
+use function max;
 use function min;
 use function mkdir;
 use function preg_match;
@@ -113,11 +114,7 @@ final class RepositoryManager
 
     public function materialize(string $target, string $checkouts, string $outputRoot): string
     {
-        $slug = preg_replace('/[^A-Za-z0-9_.-]+/', '-', basename(rtrim($target, '/')));
-        if ($slug === null || $slug === '' || $slug === '.') {
-            $slug = 'repository';
-        }
-        $destination = $checkouts . DIRECTORY_SEPARATOR . $slug . '-' . substr(hash('sha256', $target), 0, 10);
+        $destination = self::checkoutPath($target, $checkouts);
 
         if (file_exists($destination)) {
             self::remove($destination);
@@ -150,6 +147,16 @@ final class RepositoryManager
         }
 
         return $destination;
+    }
+
+    /** @psalm-pure */
+    public static function checkoutPath(string $target, string $checkouts): string
+    {
+        $slug = preg_replace('/[^A-Za-z0-9_.-]+/', '-', basename(rtrim($target, '/')));
+        if ($slug === null || $slug === '' || $slug === '.') {
+            $slug = 'repository';
+        }
+        return $checkouts . DIRECTORY_SEPARATOR . $slug . '-' . substr(hash('sha256', $target), 0, 10);
     }
 
     public function revision(string $checkout): ?string

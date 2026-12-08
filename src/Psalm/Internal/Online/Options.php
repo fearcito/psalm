@@ -37,6 +37,7 @@ final class Options
         public readonly int $parallelSonnet,
         public readonly int $parallelDocker,
         public readonly int $maxCheckouts,
+        public readonly int $minFreeDiskGb,
         public readonly string $sonnetModel,
         public readonly int $sonnetTimeout,
         public readonly bool $sonnetExplicitTargets,
@@ -125,6 +126,7 @@ final class Options
             $state->parallelSonnet,
             $state->parallelDocker,
             $state->maxCheckouts,
+            $state->minFreeDiskGb,
             $state->sonnetModel,
             $state->sonnetTimeout,
             $state->sonnetExplicitTargets,
@@ -229,6 +231,9 @@ final class Options
                 return true;
             case '--max-checkouts':
                 $state->maxCheckouts = self::positiveInteger($name, self::value($name, $inline, $arguments));
+                return true;
+            case '--min-free-disk-gb':
+                $state->minFreeDiskGb = self::positiveInteger($name, self::value($name, $inline, $arguments));
                 return true;
             case '--sonnet-model':
                 $state->sonnetModel = self::value($name, $inline, $arguments);
@@ -400,6 +405,7 @@ final class OnlineOptionsState
     public int $parallelSonnet = 2;
     public int $parallelDocker = 12;
     public int $maxCheckouts = 24;
+    public int $minFreeDiskGb = 50;
     public string $sonnetModel = 'claude-sonnet-5-5';
     public int $sonnetTimeout = 120;
     public bool $sonnetExplicitTargets = false;

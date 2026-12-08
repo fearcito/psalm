@@ -61,6 +61,7 @@ original and reproduces the attack again. The source repository is never modifie
 ./vendor/bin/psalm online --since=72h --limit=1000 --run-minutes=60 --run-drain-minutes=45
 ./vendor/bin/psalm online --since=168h --discovery-slices=168 --limit=20000
 ./vendor/bin/psalm online --parallel-deterministic=10 --parallel-sonnet=2 --parallel-docker=12
+./vendor/bin/psalm online --min-free-disk-gb=100
 ./bin/psalm-online-dashboard --watch ./runs/psalm-online/runs/RUN_ID
 ```
 
@@ -68,13 +69,14 @@ With no `--repo` or `--repos-file`, discovery selects recently updated public PH
 GitHub CLI. `--discovery-slices` partitions a large window into equal time ranges, so each range gets its own
 GitHub Search quota instead of silently losing everything after the API's first 1,000 results. The limit must be
 at least the number of slices. The final stdout document and `report.json` use the redacted `psalm-online/v1` JSON schema, while
-progress goes to stderr. The private run directory contains copied checkouts, proof artifacts, patches, bounded
-process logs, full `run.json`, append-only `events.ndjson`, and the atomically replaced `run.partial.json`.
+progress goes to stderr. A private checkout exists only while its repository is active. The run directory retains
+the repository and revision, proof artifacts, patches, bounded process logs, full `run.json`, append-only
+`events.ndjson`, and the atomically replaced `run.partial.json`.
 `--static-only` emits the same schema without executing repository code, for disposable scanners that do not have
 an isolated Docker daemon.
 
 `psalm-online-dashboard --watch` renders the structured events of a running or completed pass as a live terminal
-dashboard. It shows discovery and repository progress, lane and Docker capacity, verified exploits, proven fixes,
+dashboard. It shows discovery and repository progress, CPU, RAM, free disk, lane and Docker capacity, verified exploits, proven fixes,
 failure and timeout counts, yields, the current bottleneck, and recent activity. Closing the dashboard does not stop
 the research process.
 
@@ -108,6 +110,8 @@ attempts do not teach the ranker, and deterministic canaries, controls, and the 
 For a bounded production pass, `--run-minutes` includes the drain window. Psalm stops admitting repositories when
 `--run-drain-minutes` remain, lets admitted repositories finish, and caps child processes at the hard deadline. The
 final JSON records repositories that were not admitted.
+`--min-free-disk-gb` also closes admission and drains active repositories before the filesystem reaches its safety
+reserve. Generated PHP stacks use an ephemeral Docker volume instead of building a repository image per finding.
 The terminal status is `completed`, `completed-with-errors`, `deadline-reached`, `interrupted`, or `failed`. Only
 `completed` exits with status `0`; this prevents an incomplete empty report from being imported as a clean scan.
 

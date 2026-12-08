@@ -41,6 +41,7 @@ final class PsalmOnlineDashboard
     private int $currentEventTime = 0;
     private ?float $cpuUsage = null;
     private ?float $memoryUsage = null;
+    private ?int $diskFreeBytes = null;
     private string $selectedLane = 'static';
     private bool $controlReady = false;
 
@@ -83,7 +84,15 @@ final class PsalmOnlineDashboard
         if ($name === 'resources') {
             $this->cpuUsage = self::decimal($event['cpu'] ?? null);
             $this->memoryUsage = self::decimal($event['memory'] ?? null);
+            $this->diskFreeBytes = is_int($event['disk_free_bytes'] ?? null)
+                ? $event['disk_free_bytes']
+                : null;
             $this->applyLimits($event['limits'] ?? null);
+            return;
+        }
+        if ($name === 'run.resource_exhausted') {
+            $minimum = self::integer($event, 'minimum_free_disk_gb', 0);
+            $this->activity('LOW DISK · draining below ' . $minimum . ' GiB free');
             return;
         }
         if ($name === 'concurrency.changed') {
@@ -438,9 +447,10 @@ final class PsalmOnlineDashboard
                 $this->dockerLimit . ' slots'], $columnWeights, $leftWidth - 2),
         ];
         $laneTitle = sprintf(
-            ' Verification · CPU %s · RAM %s · docker %d/%d (+%d queued) ',
+            ' Verification · CPU %s · RAM %s · Disk %s free · docker %d/%d (+%d queued) ',
             self::percentage($this->cpuUsage),
             self::percentage($this->memoryUsage),
+            self::storage($this->diskFreeBytes),
             $stats['verify_running'],
             $this->dockerLimit,
             $stats['verify_waiting'],
@@ -558,6 +568,16 @@ final class PsalmOnlineDashboard
     private static function percentage(?float $value): string
     {
         return $value === null ? '—' : number_format(100.0 * $value, 0) . '%';
+    }
+
+    /** @psalm-pure */
+    private static function storage(?int $bytes): string
+    {
+        if ($bytes === null) {
+            return '—';
+        }
+        $gibibytes = (float) $bytes / 1_073_741_824.0;
+        return number_format($gibibytes, $gibibytes < 10.0 ? 1 : 0) . 'G';
     }
 
     /** @psalm-capabilities time */

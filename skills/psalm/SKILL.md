@@ -83,7 +83,9 @@ vendor/bin/psalm --no-progress --output-format=compact src/Foo.php src/Bar.php
   generic fix operator. `--satori-sync` publishes only findings with both a reproduced exploit and a proven fix. Its
   stdout is `psalm-online/v1` JSON; see [references/cli.md](references/cli.md). Bound discovery with
   `--run-minutes=N --run-drain-minutes=M`; the total includes the drain, and Psalm stops admitting repositories when
-  the drain starts. Use `--static-only` when the scanner has no isolated Docker daemon. Only a `completed` report
+  the drain starts. `--min-free-disk-gb=N` drains before the output filesystem reaches its reserve; completed
+  checkouts are removed after their repository and remain reproducible from the recorded target and revision.
+  Use `--static-only` when the scanner has no isolated Docker daemon. Only a `completed` report
   exits `0`; private diagnostics and process logs stay under the run directory. Production defaults use two
   one-thread scans, ten deterministic verification lanes and two bounded Sonnet request-ranking lanes under a shared
   twelve-session Docker cap. Sonnet never supplies payloads or verdicts; `--parallel-sonnet=0` disables it.

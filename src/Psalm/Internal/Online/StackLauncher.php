@@ -573,22 +573,36 @@ JS;
             : '';
         $phpVersion = self::selectPhpVersion($root);
         $runtimeImage = $this->phpRuntimeImage($proofDirectory, $phpVersion, $root);
-        $dockerfile = $proofDirectory . DIRECTORY_SEPARATOR . 'Dockerfile.php-project';
-        file_put_contents($dockerfile, self::phpProjectDockerfile($documentRoot, $phpVersion, $runtimeImage));
-        $image = 'psalm-online-php-project:' . $suffix;
         $name = 'psalm-online-php-project-' . $suffix;
-        $this->checked(
-            ['docker', 'build', '--force-rm', '--tag', $image, '--file', $dockerfile, $root],
-            $root,
-            $this->buildTimeout,
-        );
+        $initializer = 'psalm-online-php-initialize-' . $suffix;
+        $workspace = 'psalm-online-php-workspace-' . $suffix;
+        $this->checked(['docker', 'volume', 'create', $workspace], $root, $this->launchTimeout);
         $cleanup = [
+            ['docker', 'rm', '-f', $initializer],
             ['docker', 'rm', '-f', $name],
-            ['docker', 'image', 'rm', '-f', $image],
+            ['docker', 'volume', 'rm', '-f', $workspace],
             ...$cleanup,
         ];
         $this->checked(
-            self::dockerRun($name, $network, $proofDirectory, $image, 8080),
+            self::phpProjectInitializer($initializer, $network, $root, $workspace, $runtimeImage, $phpVersion),
+            $root,
+            $this->buildTimeout,
+        );
+        // `docker run --rm` removed the successful initializer. Keep its forced removal only on the failure path.
+        $cleanup = [
+            ['docker', 'rm', '-f', $name],
+            ['docker', 'volume', 'rm', '-f', $workspace],
+            ...array_slice($cleanup, 3),
+        ];
+        $this->checked(
+            self::phpProjectRun(
+                $name,
+                $network,
+                $proofDirectory,
+                $workspace,
+                $runtimeImage,
+                $documentRoot,
+            ),
             $root,
             $this->launchTimeout,
         );
@@ -671,6 +685,75 @@ JS;
             '--volume', $proofDirectory . ':/psalm-online-proof:rw',
             '--publish', '127.0.0.1::' . $port,
             $image,
+        ];
+    }
+
+    /**
+     * Copy a repository into an ephemeral volume instead of a Docker image layer. The volume is removed with the
+     * verification stack, so a long run cannot retain one complete image and build cache for every finding.
+     *
+     * @return non-empty-list<string>
+     * @psalm-pure
+     */
+    private static function phpProjectInitializer(
+        string $name,
+        string $network,
+        string $root,
+        string $workspace,
+        string $runtimeImage,
+        string $phpVersion,
+    ): array {
+        $composer = $phpVersion === '5.6'
+            ? ''
+            : 'if [ -f composer.json ]; then '
+                . 'git config --global --add safe.directory /var/www/html; '
+                . 'composer install --no-interaction --prefer-dist --no-progress; '
+                . 'fi; ';
+        $initialize = 'set -eu; cp -R /source/. /var/www/html/; rm -rf /var/www/html/.git; '
+            . 'cd /var/www/html; ' . $composer . 'chown -R www-data:www-data /var/www/html';
+
+        return [
+            'docker', 'run', '--rm', '--name', $name,
+            '--network', $network,
+            '--tmpfs', '/tmp:rw,nosuid,size=128m',
+            '--cap-drop', 'ALL', '--cap-add', 'CHOWN', '--cap-add', 'SETUID', '--cap-add', 'SETGID',
+            '--security-opt', 'no-new-privileges',
+            '--pids-limit', '256', '--memory', '2g', '--cpus', '2',
+            '--volume', $root . ':/source:ro',
+            '--volume', $workspace . ':/var/www/html:rw',
+            $runtimeImage,
+            'sh', '-c', $initialize,
+        ];
+    }
+
+    /**
+     * @return non-empty-list<string>
+     * @psalm-pure
+     */
+    private static function phpProjectRun(
+        string $name,
+        string $network,
+        string $proofDirectory,
+        string $workspace,
+        string $runtimeImage,
+        string $documentRoot,
+    ): array {
+        $root = $documentRoot === '' ? '/var/www/html' : '/var/www/html/' . $documentRoot;
+        $start = "sed -ri 's!/var/www/html!" . $root
+            . "!g' /etc/apache2/sites-available/000-default.conf; exec apache2-foreground";
+
+        return [
+            'docker', 'run', '--detach', '--name', $name,
+            '--network', $network,
+            '--tmpfs', '/tmp:rw,nosuid,size=128m',
+            '--cap-drop', 'ALL', '--cap-add', 'CHOWN', '--cap-add', 'SETUID', '--cap-add', 'SETGID',
+            '--security-opt', 'no-new-privileges',
+            '--pids-limit', '256', '--memory', '2g', '--cpus', '2',
+            '--volume', $proofDirectory . ':/psalm-online-proof:rw',
+            '--volume', $workspace . ':/var/www/html:rw',
+            '--publish', '127.0.0.1::8080',
+            $runtimeImage,
+            'sh', '-c', $start,
         ];
     }
 
@@ -1132,7 +1215,12 @@ JS;
                 [$phpVersion, 'mysql mysqli pdo_mysql'],
                 <<<'DOCKERFILE'
 FROM php:__PHP_VERSION__-apache
-RUN docker-php-ext-install __EXTENSIONS__ && printf 'short_open_tag=On\n' > /usr/local/etc/php/conf.d/psalm-online.ini
+RUN docker-php-ext-install __EXTENSIONS__ \
+    && printf 'short_open_tag=On\n' > /usr/local/etc/php/conf.d/psalm-online.ini \
+    && a2enmod rewrite headers \
+    && sed -ri 's!Listen 80!Listen 8080!g; s!<VirtualHost \*:80>!<VirtualHost *:8080>!g' \
+        /etc/apache2/ports.conf /etc/apache2/sites-available/000-default.conf
+EXPOSE 8080
 DOCKERFILE,
             );
         }
@@ -1145,38 +1233,12 @@ RUN apt-get update \
         libxml2-dev libzip-dev default-mysql-client \
     && docker-php-ext-configure gd --with-freetype --with-jpeg \
     && docker-php-ext-install curl gd mbstring mysqli pdo_mysql sockets xml zip \
+    && a2enmod rewrite headers \
+    && sed -ri 's!Listen 80!Listen 8080!g; s!<VirtualHost \*:80>!<VirtualHost *:8080>!g' \
+        /etc/apache2/ports.conf /etc/apache2/sites-available/000-default.conf \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=composer:2 /usr/bin/composer /usr/local/bin/composer
-DOCKERFILE);
-    }
-
-    /** @psalm-pure */
-    private static function phpProjectDockerfile(
-        string $documentRoot,
-        string $phpVersion,
-        string $runtimeImage,
-    ): string {
-        $root = $documentRoot === '' ? '/var/www/html' : '/var/www/html/' . $documentRoot;
-        $composer = $phpVersion !== '5.6'
-            ? 'RUN if [ -f composer.json ]; then git config --global --add safe.directory /var/www/html'
-                . ' && composer install --no-interaction --prefer-dist --no-progress; fi'
-            : '';
-        $dockerfile = <<<'DOCKERFILE'
-FROM __RUNTIME_IMAGE__
-WORKDIR /var/www/html
-COPY . /var/www/html
-__COMPOSER__
-RUN a2enmod rewrite headers \
-    && sed -ri 's!Listen 80!Listen 8080!g; s!<VirtualHost \*:80>!<VirtualHost *:8080>!g' \
-        /etc/apache2/ports.conf /etc/apache2/sites-available/000-default.conf
-RUN sed -ri 's!/var/www/html!__DOCUMENT_ROOT__!g' /etc/apache2/sites-available/000-default.conf \
-    && chown -R www-data:www-data /var/www/html
 EXPOSE 8080
-DOCKERFILE;
-        return str_replace(
-            ['__RUNTIME_IMAGE__', '__COMPOSER__', '__DOCUMENT_ROOT__'],
-            [$runtimeImage, $composer, $root],
-            $dockerfile,
-        );
+DOCKERFILE);
     }
 }

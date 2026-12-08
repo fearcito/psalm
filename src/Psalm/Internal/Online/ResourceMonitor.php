@@ -14,6 +14,8 @@ use function Amp\delay;
 use function array_map;
 use function array_sum;
 use function count;
+use function disk_free_space;
+use function disk_total_space;
 use function file_get_contents;
 use function is_readable;
 use function max;
@@ -36,6 +38,8 @@ final class ResourceMonitor
     public function __construct(
         private readonly RunRecorder $recorder,
         private readonly Closure $limits,
+        private readonly string $diskPath,
+        private readonly int $minimumFreeDiskBytes,
     ) {
         $this->cancellation = new DeferredCancellation();
     }
@@ -94,6 +98,21 @@ final class ResourceMonitor
         return min(1.0, max(0.0, 1.0 - (float) $available[1] / (float) $total[1]));
     }
 
+    /** @psalm-pure */
+    public static function diskUsage(float $total, float $free): ?float
+    {
+        if ($total <= 0.0 || $free < 0.0) {
+            return null;
+        }
+        return min(1.0, max(0.0, 1.0 - $free / $total));
+    }
+
+    public function hasDiskCapacity(): bool
+    {
+        $free = disk_free_space($this->diskPath);
+        return $free === false || $free >= $this->minimumFreeDiskBytes;
+    }
+
     private function sample(): void
     {
         $stat = is_readable('/proc/stat') ? file_get_contents('/proc/stat') : false;
@@ -106,9 +125,17 @@ final class ResourceMonitor
             $cpu = $total > 0 ? min(1.0, max(0.0, 1.0 - (float) $idle / (float) $total)) : null;
         }
         $this->previousCpu = $currentCpu;
+        $diskFree = disk_free_space($this->diskPath);
+        $diskTotal = disk_total_space($this->diskPath);
         $this->recorder->event('resources', [
             'cpu' => $cpu,
             'memory' => $meminfo === false ? null : self::memoryUsage($meminfo),
+            'disk_free_bytes' => $diskFree === false ? null : (int) $diskFree,
+            'disk_total_bytes' => $diskTotal === false ? null : (int) $diskTotal,
+            'disk' => $diskFree === false || $diskTotal === false
+                ? null
+                : self::diskUsage($diskTotal, $diskFree),
+            'disk_capacity_available' => $diskFree === false || $diskFree >= $this->minimumFreeDiskBytes,
             'limits' => ($this->limits)(),
         ]);
     }
