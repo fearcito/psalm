@@ -195,11 +195,11 @@ final class StackLauncher
         $this->pendingLaunchCleanup[$network] =& $cleanup;
 
         try {
-            $this->startCallback($network, $callback, $proofDirectory, $callbackRouter, $root);
             $cleanup = [
                 ['docker', 'rm', '-f', $callback],
                 ...$cleanup,
             ];
+            $this->startCallback($network, $callback, $proofDirectory, $callbackRouter, $root);
 
             $declaredCompose = self::composeManifest($root);
             $compose = $allowDeclaredCompose ? $declaredCompose : null;
@@ -237,15 +237,19 @@ final class StackLauncher
                     throw $e;
                 } catch (RuntimeException $e) {
                     // The commands the declared strategy added come first in $cleanup.
-                    foreach (array_slice($cleanup, 0, count($cleanup) - count($base)) as $command) {
-                        try {
-                            $this->processRunner->run(
-                                $command,
-                                $root,
-                                $this->launchTimeout,
-                                ignoreRunDeadline: true,
-                            );
-                        } catch (Throwable) {
+                    $strategyCleanup = array_slice($cleanup, 0, count($cleanup) - count($base));
+                    if ($strategyCleanup !== []) {
+                        $failedStrategy = new RunningStack(
+                            $this->processRunner,
+                            0,
+                            '',
+                            [],
+                            $strategyCleanup,
+                            $this->launchTimeout,
+                        );
+                        $failedStrategy->stop();
+                        if (!$failedStrategy->isStopped()) {
+                            $base = [...$strategyCleanup, ...$base];
                         }
                     }
                     $cleanup = $base;

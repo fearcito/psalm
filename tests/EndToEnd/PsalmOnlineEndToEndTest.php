@@ -6,6 +6,7 @@ namespace Psalm\Tests\EndToEnd;
 
 use Amp\Serialization\PassthroughSerializer;
 use Amp\TimeoutCancellation;
+use Closure;
 use InvalidArgumentException;
 use PHPUnit\Framework\TestCase;
 use Psalm\Internal\Online\AdjustableSemaphore;
@@ -30,6 +31,7 @@ use Psalm\Internal\Online\StackLauncher;
 use Psalm\Internal\Online\VerificationPriority;
 use RuntimeException;
 use Symfony\Component\Filesystem\Filesystem;
+use Symfony\Component\Process\ExecutableFinder;
 
 use function Amp\Ipc\connect;
 use function Amp\Socket\listen;
@@ -68,6 +70,7 @@ use function json_decode;
 use function json_encode;
 use function ksort;
 use function microtime;
+use function mkdir;
 use function posix_kill;
 use function random_bytes;
 use function range;
@@ -88,6 +91,7 @@ use const FILE_IGNORE_NEW_LINES;
 use const FILE_SKIP_EMPTY_LINES;
 use const GLOB_ONLYDIR;
 use const JSON_THROW_ON_ERROR;
+use const PATH_SEPARATOR;
 use const PHP_BINARY;
 use const PHP_INT_MAX;
 use const PHP_OS_FAMILY;
@@ -2558,6 +2562,78 @@ PHP);
         self::assertStringContainsString('does not expose an HTTP port', $declaredFailure);
     }
 
+    public function testOnlineRetriesFailedDeclaredCleanupAfterFallback(): void
+    {
+        $docker = (new ExecutableFinder())->find('docker');
+        self::assertIsString($docker);
+        $attempts = sys_get_temp_dir() . DIRECTORY_SEPARATOR
+            . 'PsalmOnlineCleanupAttempts-' . bin2hex(random_bytes(8));
+        $imageFile = sys_get_temp_dir() . DIRECTORY_SEPARATOR
+            . 'PsalmOnlineCleanupImage-' . bin2hex(random_bytes(8));
+        $filesystem = new Filesystem();
+
+        try {
+            $result = $this->runOnlineStackFixture(
+                'missing-port',
+                ['--min-free-disk-gb=1'],
+                static function (string $workspace) use ($attempts, $docker, $imageFile): array {
+                    $wrapperDirectory = $workspace . DIRECTORY_SEPARATOR . 'docker-wrapper';
+                    mkdir($wrapperDirectory);
+                    $wrapper = $wrapperDirectory . DIRECTORY_SEPARATOR . 'docker';
+                    file_put_contents($wrapper, <<<'SH'
+#!/bin/sh
+set -eu
+if [ "${1:-}" = image ] && [ "${2:-}" = rm ] && [ "${3:-}" = -f ]; then
+    case "${4:-}" in
+        psalm-online-project:*)
+            count=0
+            if [ -f "$PSALM_ONLINE_CLEANUP_ATTEMPTS" ]; then
+                count=$(cat "$PSALM_ONLINE_CLEANUP_ATTEMPTS")
+            fi
+            count=$((count + 1))
+            printf '%s' "$count" > "$PSALM_ONLINE_CLEANUP_ATTEMPTS"
+            printf '%s\n' "$4" >> "$PSALM_ONLINE_CLEANUP_IMAGE"
+            if [ "$count" -eq 1 ]; then
+                exit 2
+            fi
+            ;;
+    esac
+fi
+exec "$PSALM_ONLINE_REAL_DOCKER" "$@"
+SH);
+                    chmod($wrapper, 0700);
+                    return [
+                        'PATH' => $wrapperDirectory . PATH_SEPARATOR . (string) getenv('PATH'),
+                        'PSALM_ONLINE_CLEANUP_ATTEMPTS' => $attempts,
+                        'PSALM_ONLINE_CLEANUP_IMAGE' => $imageFile,
+                        'PSALM_ONLINE_REAL_DOCKER' => $docker,
+                    ];
+                },
+            );
+
+            self::assertGreaterThanOrEqual(2, (int) file_get_contents($attempts));
+            $images = file($imageFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+            self::assertIsArray($images);
+            $retriedImage = $images[0] ?? null;
+            self::assertIsString($retriedImage);
+            self::assertSame(
+                2,
+                substr_count(
+                    $result['events'],
+                    '"command":["docker","image","rm","-f","' . $retriedImage . '"]',
+                ),
+            );
+        } finally {
+            if (is_file($imageFile)) {
+                $images = file($imageFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+                foreach (is_array($images) ? array_unique($images) : [] as $image) {
+                    self::newProcess([$docker, 'image', 'rm', '-f', $image])->run();
+                }
+            }
+            $filesystem->remove([$attempts, $imageFile]);
+        }
+    }
+
     public function testOnlineFallsBackWhenDeclaredContainerStopsDuringStartup(): void
     {
         $result = $this->runOnlineStackFixture('startup-failure');
@@ -2832,6 +2908,7 @@ PHP);
 
     /**
      * @param list<string> $extraArguments
+     * @param null|Closure(non-empty-string): array<string, string|false> $environment
      * @return array{
      *     finding: array<array-key, mixed>,
      *     findings: list<array<array-key, mixed>>,
@@ -2839,14 +2916,18 @@ PHP);
      *     document: array<array-key, mixed>
      * }
      */
-    private function runOnlineStackFixture(string $name, array $extraArguments = []): array
-    {
+    private function runOnlineStackFixture(
+        string $name,
+        array $extraArguments = [],
+        ?Closure $environment = null,
+    ): array {
         $fixture = __DIR__ . '/../fixtures/PsalmOnlineStacks/' . $name;
         $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnlineStack-' . bin2hex(random_bytes(8));
         $filesystem = new Filesystem();
         $filesystem->mirror($fixture, $workspace);
 
         try {
+            $processEnvironment = $environment === null ? [] : $environment($workspace);
             $process = self::newProcess(
                 [...[
                     PHP_BINARY,
@@ -2857,7 +2938,7 @@ PHP);
                     '--no-progress',
                 ], ...$extraArguments],
                 dirname($this->psalm),
-                self::agentEnvVarsToUnset(),
+                [...$processEnvironment, ...self::agentEnvVarsToUnset()],
             );
             $process->setTimeout(600);
             $process->mustRun();
