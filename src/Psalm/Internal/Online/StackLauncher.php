@@ -46,6 +46,7 @@ use function preg_match;
 use function preg_split;
 use function random_bytes;
 use function realpath;
+use function spl_object_id;
 use function str_contains;
 use function str_replace;
 use function str_starts_with;
@@ -83,6 +84,12 @@ final class StackLauncher
 
     /** @var array<string, string> */
     private array $dependencyInstallFailures = [];
+
+    /** @var array<int, RunningStack> */
+    private array $runningStacks = [];
+
+    /** @var array<string, list<non-empty-list<string>>> */
+    private array $pendingLaunchCleanup = [];
 
     public function __construct(
         private readonly ProcessRunner $processRunner,
@@ -162,6 +169,8 @@ final class StackLauncher
 
         $this->checked(['docker', 'network', 'create', $network], $root, $this->launchTimeout);
         $cleanup[] = ['docker', 'network', 'rm', $network];
+        // The coordinator retries this list if a signal prevents the launch fiber from cleaning it up.
+        $this->pendingLaunchCleanup[$network] =& $cleanup;
 
         try {
             $this->startCallback($network, $callback, $proofDirectory, $callbackRouter, $root);
@@ -181,7 +190,7 @@ final class StackLauncher
             if ($compose !== null || $dockerfile !== null) {
                 $base = $cleanup;
                 try {
-                    return $compose !== null
+                    $stack = $compose !== null
                         ? $this->launchCompose(
                             $root,
                             $proofDirectory,
@@ -200,6 +209,8 @@ final class StackLauncher
                             $cleanup,
                             $fallback,
                         );
+                    unset($this->pendingLaunchCleanup[$network]);
+                    return $stack;
                 } catch (RunDeadlineReached $e) {
                     throw $e;
                 } catch (RuntimeException $e) {
@@ -228,7 +239,7 @@ final class StackLauncher
             }
 
             try {
-                return $this->launchPhpProject(
+                $stack = $this->launchPhpProject(
                     $root,
                     $proofDirectory,
                     $finding,
@@ -237,6 +248,8 @@ final class StackLauncher
                     $cleanup,
                     $fallback,
                 );
+                unset($this->pendingLaunchCleanup[$network]);
+                return $stack;
             } catch (RuntimeException $e) {
                 if (isset($fallback['declared_compose_policy'])) {
                     throw new RuntimeException(
@@ -261,16 +274,20 @@ final class StackLauncher
                 );
             }
         } catch (Throwable $e) {
-            foreach ($cleanup as $command) {
-                try {
-                    $this->processRunner->run(
-                        $command,
-                        $root,
-                        $this->launchTimeout,
-                        ignoreRunDeadline: true,
-                    );
-                } catch (Throwable) {
-                }
+            if ($cleanup === []) {
+                throw $e;
+            }
+            $failedLaunch = new RunningStack(
+                $this->processRunner,
+                0,
+                '',
+                [],
+                $cleanup,
+                $this->launchTimeout,
+            );
+            $failedLaunch->stop();
+            if ($failedLaunch->isStopped()) {
+                unset($this->pendingLaunchCleanup[$network]);
             }
             if ($e instanceof RuntimeException
                 && !$e instanceof RunDeadlineReached
@@ -281,6 +298,63 @@ final class StackLauncher
             }
             throw $e;
         }
+    }
+
+    public function stopAll(): void
+    {
+        for ($attempt = 0; $attempt < 3; $attempt++) {
+            foreach ($this->pendingLaunchCleanup as $network => $cleanup) {
+                if ($cleanup === []) {
+                    unset($this->pendingLaunchCleanup[$network]);
+                    continue;
+                }
+                $failedLaunch = new RunningStack(
+                    $this->processRunner,
+                    0,
+                    '',
+                    [],
+                    $cleanup,
+                    $this->launchTimeout,
+                    function (RunningStack $_stopped) use ($network): void {
+                        unset($this->pendingLaunchCleanup[$network]);
+                    },
+                );
+                $failedLaunch->stop();
+            }
+            foreach ($this->runningStacks as $stack) {
+                $stack->stop();
+            }
+            if ($this->pendingLaunchCleanup === [] && $this->runningStacks === []) {
+                return;
+            }
+            delay(0.1);
+        }
+    }
+
+    /**
+     * @param array<string, scalar|null> $metadata
+     * @param non-empty-list<non-empty-list<string>> $cleanup
+     * @psalm-capabilities read-props|write-this-props|write-refs
+     */
+    private function runningStack(
+        int $port,
+        string $documentRoot,
+        array $metadata,
+        array $cleanup,
+    ): RunningStack {
+        $stack = new RunningStack(
+            $this->processRunner,
+            $port,
+            $documentRoot,
+            $metadata,
+            $cleanup,
+            $this->launchTimeout,
+            function (RunningStack $stopped): void {
+                unset($this->runningStacks[spl_object_id($stopped)]);
+            },
+        );
+        $this->runningStacks[spl_object_id($stack)] = $stack;
+        return $stack;
     }
 
     private function requireDocker(): void
@@ -492,8 +566,7 @@ JS;
         $this->built([...$composeCommand, 'up', '--build', '--detach'], $root);
         $published = $this->composePort($composeCommand, $service, $port, $root);
 
-        return new RunningStack(
-            $this->processRunner,
+        return $this->runningStack(
             $published,
             '',
             [
@@ -504,7 +577,6 @@ JS;
                 'browser_host' => $service,
             ],
             $cleanup,
-            $this->launchTimeout,
         );
     }
 
@@ -542,8 +614,7 @@ JS;
         $published = $this->containerPort($name, $port, $root);
         $this->requireStableContainer($name, $root);
 
-        return new RunningStack(
-            $this->processRunner,
+        return $this->runningStack(
             $published,
             '',
             [
@@ -554,7 +625,6 @@ JS;
                 ...$fallback,
             ],
             $cleanup,
-            $this->launchTimeout,
         );
     }
 
@@ -644,8 +714,7 @@ JS;
             }
         }
 
-        return new RunningStack(
-            $this->processRunner,
+        return $this->runningStack(
             $published,
             $documentRoot,
             [
@@ -659,7 +728,6 @@ JS;
                 ...$fallback,
             ],
             $cleanup,
-            $this->launchTimeout,
         );
     }
 

@@ -21,6 +21,7 @@ use Psalm\Internal\Online\RunDeadlineReached;
 use Psalm\Internal\Online\RunInterrupted;
 use Psalm\Internal\Online\RunRecorder;
 use Psalm\Internal\Online\RunWindow;
+use Psalm\Internal\Online\RunningStack;
 use Psalm\Internal\Online\SatoriSynchronizer;
 use Psalm\Internal\Online\Scanner;
 use Psalm\Internal\Online\SonnetPlanner;
@@ -852,6 +853,41 @@ PHP);
             ignoreRunDeadline: true,
         );
         self::assertSame('cleanup', $cleanup->stdout);
+    }
+
+    public function testOnlineStackRetriesCleanupThatCouldNotStartDuringInterruption(): void
+    {
+        $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnlineCleanup-' . bin2hex(random_bytes(8));
+        $filesystem = new Filesystem();
+        $filesystem->mkdir($workspace);
+        $attempts = $workspace . DIRECTORY_SEPARATOR . 'attempts';
+        $cleanup = $workspace . DIRECTORY_SEPARATOR . 'cleanup.php';
+        file_put_contents($cleanup, <<<'PHP'
+        <?php
+        $attempts = $argv[1];
+        $count = is_file($attempts) ? (int) file_get_contents($attempts) : 0;
+        file_put_contents($attempts, (string) ($count + 1));
+        exit($count === 0 ? 2 : 0);
+        PHP);
+
+        try {
+            $stack = new RunningStack(
+                new ProcessRunner(),
+                8080,
+                '',
+                [],
+                [[PHP_BINARY, $cleanup, $attempts]],
+                5,
+            );
+            $stack->stop();
+            self::assertFalse($stack->isStopped());
+            $stack->stop();
+            self::assertTrue($stack->isStopped());
+            $stack->stop();
+            self::assertSame('2', file_get_contents($attempts));
+        } finally {
+            $filesystem->remove($workspace);
+        }
     }
 
     public function testOnlineBoundsAndRecordsProcessOutput(): void

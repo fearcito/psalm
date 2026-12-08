@@ -167,29 +167,31 @@ final class Online
                 },
             );
             $scanner = new Scanner($processRunner, $psalm, $options->scanTimeout);
-            $verifier = new Verifier(
-                new StackLauncher($processRunner, $options->buildTimeout, $options->verifyTimeout),
-                $options->verifyTimeout,
-            );
+            $stackLauncher = new StackLauncher($processRunner, $options->buildTimeout, $options->verifyTimeout);
+            $verifier = new Verifier($stackLauncher, $options->verifyTimeout);
             $fixer = new Fixer();
             $evolution = new EvolutionStore($options->outputDirectory, $recorder);
             $targets = $repositoryManager->targets($options);
-            $state = self::runRepositories(
-                $targets,
-                $runDirectory,
-                $checkouts,
-                $artifacts,
-                $repositoryManager,
-                $scanner,
-                $verifier,
-                $fixer,
-                $evolution,
-                $processRunner,
-                $options,
-                $recorder,
-                $runWindow,
-                $run,
-            );
+            try {
+                $state = self::runRepositories(
+                    $targets,
+                    $runDirectory,
+                    $checkouts,
+                    $artifacts,
+                    $repositoryManager,
+                    $scanner,
+                    $verifier,
+                    $fixer,
+                    $evolution,
+                    $processRunner,
+                    $options,
+                    $recorder,
+                    $runWindow,
+                    $run,
+                );
+            } finally {
+                $stackLauncher->stopAll();
+            }
             $findings = $state['findings'];
             $repositoryErrors = $state['repository_errors'];
             $repositoryRuns = $state['repository_runs'];
