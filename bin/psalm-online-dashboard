@@ -59,6 +59,9 @@ final class PsalmOnlineDashboard
     /** @var array<string, int> */
     private array $verificationReasons = [];
 
+    /** @var array<string, string> */
+    private array $verificationReasonByFinding = [];
+
     /** @param array<array-key, mixed> $event */
     public function apply(array $event): void
     {
@@ -192,10 +195,6 @@ final class PsalmOnlineDashboard
         if ($name === 'finding.original_verification.finished'
             || $name === 'finding.sonnet_verification.finished'
         ) {
-            $reasonCode = is_string($event['reason_code'] ?? null) ? $event['reason_code'] : null;
-            if ($reasonCode !== null) {
-                $this->verificationReasons[$reasonCode] = ($this->verificationReasons[$reasonCode] ?? 0) + 1;
-            }
             $fingerprint = is_string($event['finding'] ?? null) ? $event['finding'] : null;
             if ($fingerprint !== null) {
                 $this->verifiedFindings[$fingerprint] = true;
@@ -210,6 +209,36 @@ final class PsalmOnlineDashboard
                 $this->exploitedFindings[$fingerprint] = true;
                 $this->exploits++;
                 $this->activity('EXPLOIT reproduced · ' . ($repository ?? 'unknown repository'));
+            }
+            return;
+        }
+        if ($name === 'finding.verification.selected') {
+            $fingerprint = is_string($event['finding'] ?? null) ? $event['finding'] : null;
+            $reasonCode = is_string($event['reason_code'] ?? null) ? $event['reason_code'] : null;
+            if ($fingerprint === null || $reasonCode === null) {
+                return;
+            }
+            $previousReason = $this->verificationReasonByFinding[$fingerprint] ?? null;
+            if ($previousReason !== null && isset($this->verificationReasons[$previousReason])) {
+                $this->verificationReasons[$previousReason]--;
+                if ($this->verificationReasons[$previousReason] <= 0) {
+                    unset($this->verificationReasons[$previousReason]);
+                }
+            }
+            $this->verificationReasonByFinding[$fingerprint] = $reasonCode;
+            $this->verificationReasons[$reasonCode] = ($this->verificationReasons[$reasonCode] ?? 0) + 1;
+            $this->verifiedFindings[$fingerprint] = true;
+            if (($event['sink_reached'] ?? false) === true) {
+                $this->sinkReachedFindings[$fingerprint] = true;
+            } else {
+                unset($this->sinkReachedFindings[$fingerprint]);
+            }
+            if (($event['outcome'] ?? null) === 'exploited') {
+                if (!isset($this->exploitedFindings[$fingerprint])) {
+                    $this->exploitedFindings[$fingerprint] = true;
+                    $this->exploits++;
+                    $this->activity('EXPLOIT reproduced · ' . ($repository ?? 'unknown repository'));
+                }
             }
             return;
         }

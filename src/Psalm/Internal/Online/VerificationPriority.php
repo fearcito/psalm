@@ -79,36 +79,43 @@ final class VerificationPriority
         );
 
         $prioritized = [];
+        $unsupported = [];
         $buckets = [];
         $bucketOrder = [];
         foreach ($ranked as $item) {
-            if ($item['learned']) {
-                $prioritized[] = $item['finding'];
+            $finding = $item['finding'];
+            if (($finding['verification_supported'] ?? true) !== true) {
+                $unsupported[] = $finding;
                 continue;
             }
-            $finding = $item['finding'];
-            $type = is_string($finding['issue_type'] ?? null) ? $finding['issue_type'] : 'finding';
-            if (!isset($buckets[$type])) {
-                $buckets[$type] = [];
-                $bucketOrder[] = $type;
+            if ($item['learned']) {
+                $prioritized[] = $finding;
+                continue;
             }
-            $buckets[$type][] = $finding;
+            $bucket = is_string($finding['family'] ?? null)
+                ? $finding['family']
+                : (is_string($finding['issue_type'] ?? null) ? $finding['issue_type'] : 'finding');
+            if (!isset($buckets[$bucket])) {
+                $buckets[$bucket] = [];
+                $bucketOrder[] = $bucket;
+            }
+            $buckets[$bucket][] = $finding;
         }
         $positions = [];
         do {
             $added = false;
-            foreach ($bucketOrder as $type) {
-                $position = $positions[$type] ?? 0;
-                if (!isset($buckets[$type][$position])) {
+            foreach ($bucketOrder as $bucket) {
+                $position = $positions[$bucket] ?? 0;
+                if (!isset($buckets[$bucket][$position])) {
                     continue;
                 }
-                $prioritized[] = $buckets[$type][$position];
-                $positions[$type] = $position + 1;
+                $prioritized[] = $buckets[$bucket][$position];
+                $positions[$bucket] = $position + 1;
                 $added = true;
             }
         } while ($added);
 
-        return $prioritized;
+        return [...$prioritized, ...$unsupported];
     }
 
     /**
@@ -117,6 +124,9 @@ final class VerificationPriority
      */
     private static function findingScore(array $finding): int
     {
+        if (($finding['verification_supported'] ?? true) !== true) {
+            return 0;
+        }
         $type = is_string($finding['issue_type'] ?? null) ? $finding['issue_type'] : '';
         $score = self::WEIGHTS[$type] ?? 100;
         $input = is_array($finding['input'] ?? null) ? $finding['input'] : [];

@@ -1682,12 +1682,16 @@ final class Online
                     $repositoryStackFailureDiagnostic,
                     $verificationSkipReasonCode,
                 );
-                if ($verificationSkipReasonCode === null && !$options->staticOnly) {
-                    $verificationAttempts++;
-                }
                 $verification = is_array($processed['verification'] ?? null)
                     ? $processed['verification']
                     : [];
+                if (!$options->staticOnly
+                    && $verificationSkipReasonCode === null
+                    && ($verification['skipped'] ?? false) !== true
+                    && ($verification['supported'] ?? true) === true
+                ) {
+                    $verificationAttempts++;
+                }
                 if (($verification['exploited'] ?? false) === true) {
                     $repositoryExploited = true;
                 }
@@ -1698,7 +1702,21 @@ final class Online
                 }
                 $sinkReached = ($verification['attack_sink_reached'] ?? false) === true;
                 $httpStatus = is_int($verification['http_status'] ?? null) ? $verification['http_status'] : null;
-                if ($sinkReached) {
+                $healthyResponse = $httpStatus !== null && $httpStatus < 500;
+                $verificationAttemptsData = is_array($processed['verification_attempts'] ?? null)
+                    ? $processed['verification_attempts']
+                    : [];
+                /** @var mixed $attempt */
+                foreach ($verificationAttemptsData as $attempt) {
+                    if (is_array($attempt)
+                        && is_int($attempt['http_status'] ?? null)
+                        && $attempt['http_status'] < 500
+                    ) {
+                        $healthyResponse = true;
+                        break;
+                    }
+                }
+                if ($sinkReached || $healthyResponse) {
                     $unhealthyStatuses = [];
                 } elseif ($httpStatus !== null && $httpStatus >= 500) {
                     $unhealthyStatuses[$httpStatus] = ($unhealthyStatuses[$httpStatus] ?? 0) + 1;
@@ -1913,6 +1931,14 @@ final class Online
                 }
             }
             $finding['verification'] = $originalProof;
+            $recorder->event('finding.verification.selected', [
+                'repository' => $repository,
+                'finding' => $fingerprint,
+                'outcome' => $originalProof['exploited'] === true ? 'exploited' : 'not-reproduced',
+                'reason_code' => self::verificationReasonCode($originalProof),
+                'sink_reached' => $originalProof['attack_sink_reached'],
+                'strategy' => $originalProof['strategy'],
+            ]);
             $finding['fix'] = [
                 'available' => false,
                 'proven' => false,

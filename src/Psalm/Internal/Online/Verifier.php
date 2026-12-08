@@ -753,8 +753,10 @@ final class Verifier
         $deadline = $started + min(self::MAX_ROUTE_PROBE_SECONDS, max(1.0, (float) $this->timeout));
         $attempts = 0;
         $statuses = [];
+        $previousMissStatuses = null;
         do {
             $retry = false;
+            $passStatuses = [];
             foreach ($prefixes as $prefix) {
                 $candidate = $prefix . rawurlencode(basename($probe));
                 $remaining = $deadline - microtime(true);
@@ -778,6 +780,7 @@ final class Verifier
                 $status = self::responseStatus($response);
                 if ($status !== null) {
                     $statuses[$candidate] = $status;
+                    $passStatuses[$candidate] = $status;
                     $retry = $retry || $status >= 500;
                 }
                 if ($status === 200
@@ -793,14 +796,20 @@ final class Verifier
                 }
             }
             if (!$retry) {
-                return [
-                    'path' => null,
-                    'reason' => 'stable-http-miss',
-                    'elapsed_ms' => (int) ((microtime(true) - $started) * 1_000.0),
-                    'attempts' => $attempts,
-                    'statuses' => $statuses,
-                ];
+                if ($previousMissStatuses === $passStatuses) {
+                    return [
+                        'path' => null,
+                        'reason' => 'stable-http-miss',
+                        'elapsed_ms' => (int) ((microtime(true) - $started) * 1_000.0),
+                        'attempts' => $attempts,
+                        'statuses' => $statuses,
+                    ];
+                }
+                $previousMissStatuses = $passStatuses;
+                delay(0.25);
+                continue;
             }
+            $previousMissStatuses = null;
             delay(0.5);
         } while (microtime(true) < $deadline);
 
@@ -1620,6 +1629,7 @@ final class Verifier
             && is_string($authentication['credential_field'] ?? null)
         ) {
             $parts[] = 'PSALM_ONLINE_COOKIE_JAR="${PSALM_ONLINE_COOKIE_JAR:-$(mktemp)}";';
+            $parts[] = 'trap \'rm -f "$PSALM_ONLINE_COOKIE_JAR"\' EXIT;';
             $parts[] = 'curl -sS --globoff --max-time ' . $timeout
                 . ' --request POST --cookie-jar "$PSALM_ONLINE_COOKIE_JAR" --output /dev/null'
                 . ' --header ' . self::shellQuote('Content-Type: application/x-www-form-urlencoded')

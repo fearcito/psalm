@@ -38,6 +38,7 @@ use function array_fill;
 use function array_filter;
 use function array_keys;
 use function array_map;
+use function array_slice;
 use function array_unique;
 use function array_values;
 use function bin2hex;
@@ -66,6 +67,7 @@ use function ksort;
 use function microtime;
 use function posix_kill;
 use function random_bytes;
+use function range;
 use function sort;
 use function str_contains;
 use function str_repeat;
@@ -304,6 +306,15 @@ SH;
                 'outcome' => 'exploited',
                 'reason_code' => 'verify/exploited',
                 'sink_reached' => true,
+            ],
+            [
+                'event' => 'finding.verification.selected',
+                'repository' => 'acme/app',
+                'finding' => 'finding-1',
+                'outcome' => 'exploited',
+                'reason_code' => 'verify/exploited',
+                'sink_reached' => true,
+                'strategy' => 'deterministic',
             ],
             [
                 'event' => 'repository.verification.budget_exhausted',
@@ -694,15 +705,60 @@ SH;
         );
 
         $prioritized = VerificationPriority::prioritize([
-            ['issue_type' => 'TaintedSSRF', 'fingerprint' => 'ssrf-1'],
-            ['issue_type' => 'TaintedSSRF', 'fingerprint' => 'ssrf-2'],
-            ['issue_type' => 'TaintedSSRF', 'fingerprint' => 'ssrf-3'],
-            ['issue_type' => 'TaintedFile', 'fingerprint' => 'file-1'],
-            ['issue_type' => 'TaintedHtml', 'fingerprint' => 'html-1'],
+            [
+                'issue_type' => 'TaintedSSRF',
+                'family' => 'server-side-request-forgery',
+                'fingerprint' => 'ssrf-1',
+            ],
+            [
+                'issue_type' => 'TaintedSSRF',
+                'family' => 'server-side-request-forgery',
+                'fingerprint' => 'ssrf-2',
+            ],
+            ['issue_type' => 'TaintedFile', 'family' => 'path-traversal', 'fingerprint' => 'file-1'],
+            ['issue_type' => 'TaintedHtml', 'family' => 'cross-site-scripting', 'fingerprint' => 'html-1'],
+            [
+                'issue_type' => 'TaintedHtmlAttribute',
+                'family' => 'cross-site-scripting',
+                'fingerprint' => 'attribute-1',
+            ],
+            [
+                'issue_type' => 'TaintedUrlScheme',
+                'family' => 'cross-site-scripting',
+                'fingerprint' => 'url-1',
+            ],
         ]);
         self::assertSame(
-            ['ssrf-1', 'file-1', 'html-1', 'ssrf-2', 'ssrf-3'],
+            ['ssrf-1', 'file-1', 'url-1', 'ssrf-2', 'attribute-1', 'html-1'],
             array_column($prioritized, 'fingerprint'),
+        );
+
+        $prioritized = VerificationPriority::prioritize([
+            [
+                'issue_type' => 'TaintedHtml',
+                'family' => 'cross-site-scripting',
+                'fingerprint' => 'supported-1',
+                'verification_supported' => true,
+            ],
+            [
+                'issue_type' => 'TaintedHtml',
+                'family' => 'cross-site-scripting',
+                'fingerprint' => 'supported-2',
+                'verification_supported' => true,
+            ],
+            ...array_map(
+                static fn(int $index): array => [
+                    'issue_type' => 'TaintedEval',
+                    'family' => 'unsupported-' . $index,
+                    'fingerprint' => 'unsupported-' . $index,
+                    'verification_supported' => false,
+                ],
+                range(1, 9),
+            ),
+        ]);
+        self::assertSame(
+            ['supported-1', 'supported-2'],
+            array_slice(array_column($prioritized, 'fingerprint'), 0, 2),
         );
     }
 
@@ -2440,6 +2496,7 @@ PHP);
         self::assertIsString($command);
         self::assertStringContainsString('PSALM_ONLINE_AUTH_VALUE', $command);
         self::assertStringContainsString('--cookie-jar', $command);
+        self::assertStringContainsString('trap \'rm -f "$PSALM_ONLINE_COOKIE_JAR"\' EXIT', $command);
         self::assertStringNotContainsString('fixture-password', $command);
     }
 
