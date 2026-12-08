@@ -348,6 +348,14 @@ SH;
                 'reason_code' => 'verify/repository-attempt-budget-exhausted',
             ],
             [
+                'event' => 'repository.verification.deferred',
+                'repository' => 'acme/app',
+                'reason_code' => 'verify/repository-attempt-budget-exhausted',
+                'processed_candidates' => 8,
+                'remaining_candidates' => 7,
+                'candidate_artifact' => 'artifacts/candidates/acme.json',
+            ],
+            [
                 'event' => 'diagnostic.recorded',
                 'reason_code' => 'verify/failed',
             ],
@@ -397,10 +405,11 @@ SH;
             self::assertStringContainsString('1 / 1 / 0', $result->stdout);
             self::assertStringContainsString('Where to improve', $result->stdout);
             self::assertStringContainsString('2 tested · 1 reached sink', $result->stdout);
-            self::assertStringContainsString('Reasons: exploited 1', $result->stdout);
+            self::assertStringContainsString('exploited 1', $result->stdout);
             self::assertStringContainsString('route missed 1', $result->stdout);
-            self::assertStringContainsString('budget skipped 1', $result->stdout);
+            self::assertStringContainsString('budget skipped 8', $result->stdout);
             self::assertStringContainsString('verification budget exhausted after 8 attempts', $result->stdout);
+            self::assertStringContainsString('deferred 7 candidates to the repository artifact', $result->stdout);
         } finally {
             $filesystem->remove($workspace);
         }
@@ -2681,11 +2690,35 @@ PHP);
         self::assertFalse($verification['control_effect_observed'] ?? true);
         self::assertTrue($verification['benign_control_passed'] ?? false);
         self::assertTrue($verification['exploited'] ?? false);
+        $proof = $verification['proof']['stdout'] ?? null;
+        self::assertIsString($proof);
+        self::assertStringContainsString('.listing-proof', $proof);
+    }
+
+    public function testOnlineProvesAnAttackerSelectedGlob(): void
+    {
+        $result = $this->runOnlineStackFixture('path-glob-read', ['--min-free-disk-gb=1']);
+        $finding = $result['finding'];
+        $verification = $finding['verification'] ?? null;
+        self::assertIsArray($verification);
+
+        self::assertSame('TaintedFile', $finding['issue_type'] ?? null);
+        self::assertSame('glob', $finding['input']['sink_api'] ?? null);
+        $attackParameters = $verification['attack_parameters'] ?? null;
+        self::assertIsArray($attackParameters);
+        $attackPath = $attackParameters['path'] ?? null;
+        self::assertIsString($attackPath);
+        self::assertStringEndsWith('/*', $attackPath);
+        self::assertTrue($verification['attack_sink_reached'] ?? false);
+        self::assertTrue($verification['causal_effect_observed'] ?? false);
+        self::assertFalse($verification['control_effect_observed'] ?? true);
+        self::assertTrue($verification['benign_control_passed'] ?? false);
+        self::assertTrue($verification['exploited'] ?? false);
     }
 
     public function testOnlineBreaksOutOfAQuotedHtmlAttribute(): void
     {
-        $result = $this->runOnlineStackFixture('xss-attribute-breakout');
+        $result = $this->runOnlineStackFixture('xss-attribute-breakout', ['--min-free-disk-gb=1']);
         $finding = $result['finding'];
         $verification = $finding['verification'] ?? null;
         self::assertIsArray($verification);
@@ -2697,6 +2730,13 @@ PHP);
         self::assertTrue($verification['benign_control_passed'] ?? false);
         self::assertTrue($verification['exploited'] ?? false);
         self::assertSame(2, $verification['attack_attempts'] ?? null);
+        $nonce = $verification['nonce'] ?? null;
+        self::assertIsString($nonce);
+        $proof = $verification['proof'] ?? null;
+        self::assertIsArray($proof);
+        $command = $proof['command'] ?? null;
+        self::assertIsString($command);
+        self::assertStringContainsString('/xss-' . $nonce . '-1', $command);
     }
 
     public function testOnlineBoundsDiscoveryForAnUnservedController(): void
@@ -2730,7 +2770,10 @@ PHP);
 
     public function testOnlineBoundsDynamicAttemptsPerRepository(): void
     {
-        $result = $this->runOnlineStackFixture('verification-budget', ['--verify-timeout=3']);
+        $result = $this->runOnlineStackFixture(
+            'verification-budget',
+            ['--verify-timeout=3', '--min-free-disk-gb=1'],
+        );
 
         self::assertSame(8, substr_count($result['events'], '"event":"finding.original_verification.finished"'));
         self::assertSame(0, substr_count($result['events'], '"event":"finding.original_verification.skipped"'));
@@ -2738,6 +2781,25 @@ PHP);
         self::assertSame(1, substr_count($result['events'], '"event":"repository.verification.deferred"'));
         self::assertSame(1, substr_count($result['events'], '"remaining_candidates":2'));
         self::assertSame(2, substr_count($result['events'], 'verify/repository-attempt-budget-exhausted'));
+        $repositoryRun = $result['document']['repository_runs'][0] ?? null;
+        self::assertIsArray($repositoryRun);
+        self::assertSame('partially-verified', $repositoryRun['status'] ?? null);
+        self::assertSame(
+            [
+                'reason_code' => 'verify/repository-attempt-budget-exhausted',
+                'processed_candidates' => 8,
+                'remaining_candidates' => 2,
+                'candidate_artifact' => $repositoryRun['candidate_artifact'] ?? null,
+                'diagnostic_id' => null,
+            ],
+            $repositoryRun['verification_deferred'] ?? null,
+        );
+        $phases = $repositoryRun['phases'] ?? null;
+        self::assertIsArray($phases);
+        $verifyPhase = $phases['verify'] ?? null;
+        self::assertIsArray($verifyPhase);
+        self::assertSame('partial', $verifyPhase['outcome'] ?? null);
+        self::assertSame(1, $result['document']['stats']['repositories_partially_verified'] ?? null);
     }
 
     /** @param list<array<array-key, mixed>> $findings */
@@ -2759,7 +2821,8 @@ PHP);
      * @return array{
      *     finding: array<array-key, mixed>,
      *     findings: list<array<array-key, mixed>>,
-     *     events: string
+     *     events: string,
+     *     document: array<array-key, mixed>
      * }
      */
     private function runOnlineStackFixture(string $name, array $extraArguments = []): array
@@ -2806,7 +2869,7 @@ PHP);
             $finding = $findings[0] ?? null;
             self::assertIsArray($finding);
             /** @var list<array<array-key, mixed>> $findings */
-            return ['finding' => $finding, 'findings' => $findings, 'events' => $events];
+            return ['finding' => $finding, 'findings' => $findings, 'events' => $events, 'document' => $private];
         } finally {
             $filesystem->remove($workspace);
         }

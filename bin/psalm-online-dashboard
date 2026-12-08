@@ -185,6 +185,16 @@ final class PsalmOnlineDashboard
             $this->activity('runtime circuit opened after repeated HTTP ' . $status . '; slot released');
             return;
         }
+        if ($name === 'repository.verification.deferred') {
+            $remaining = self::integer($event, 'remaining_candidates', 0);
+            $reasonCode = is_string($event['reason_code'] ?? null) ? $event['reason_code'] : null;
+            if ($reasonCode !== null && $remaining > 0) {
+                $this->verificationReasons[$reasonCode] = ($this->verificationReasons[$reasonCode] ?? 0)
+                    + $remaining;
+            }
+            $this->activity('deferred ' . $remaining . ' candidates to the repository artifact');
+            return;
+        }
         if ($name === 'finding.original_verification.skipped') {
             $reasonCode = is_string($event['reason_code'] ?? null) ? $event['reason_code'] : null;
             if ($reasonCode !== null) {

@@ -403,7 +403,7 @@ final class Verifier
             $controlPassed,
             $controlEffectObserved,
             $effectDetail,
-            self::evidencePath($family, $callbackLog, $containerCanary),
+            self::evidencePath($family, $callbackLog, $containerCanary, $input),
             $reflection,
         );
         /**
@@ -517,6 +517,14 @@ final class Verifier
 
         [$attempt, $attackIndex, $attackResponse, $attackSinkReached, $effectObserved, $effectDetail]
             = $this->attack($stack->port, $method, $path, $attempts, $input, $family, $oracle);
+        if ($family === 'path-traversal'
+            && self::isDirectoryRead($input)
+            && $effectObserved
+            && $effectDetail !== null
+            && file_put_contents($oracle['canary'] . '.listing-proof', $effectDetail . "\n") === false
+        ) {
+            throw new RuntimeException('Could not persist the directory listing oracle');
+        }
         $attackMarkerSize = $attackSinkReached ? (int) filesize($oracle['sink']) : 0;
         [$controlResponse, $controlSinkReached, $controlEffectObserved, $controlPassed] = $this->verifyControl(
             $stack->port,
@@ -1047,8 +1055,9 @@ final class Verifier
                 $root,
             );
             $attackSinkReached = $this->awaitFile($sinkMarker);
-            $effectObserved = $this->awaitContent($callbackLog, '/xss-' . $nonce);
-            $effectDetail = $effectObserved ? '/xss-' . $nonce : null;
+            $effectPath = '/xss-' . $nonce . '-' . $index;
+            $effectObserved = $this->awaitContent($callbackLog, $effectPath);
+            $effectDetail = $effectObserved ? $effectPath : null;
             if ($attackSinkReached && $effectObserved) {
                 break;
             }
@@ -1067,7 +1076,7 @@ final class Verifier
             $root,
         );
         $controlSinkReached = $this->awaitGrowth($sinkMarker, $attackMarkerSize);
-        $controlEffectObserved = $this->awaitContent($callbackLog, '/xss-' . $nonce);
+        $controlEffectObserved = $this->awaitContent($callbackLog, $effectPath);
         $controlResponse = $this->request($stack->port, $method, $path, $attempt['control'], $input);
         $controlPassed = $controlSinkReached && !$controlEffectObserved;
 
@@ -1160,11 +1169,21 @@ final class Verifier
         return [$response, $sinkReached, $effectObserved, $sinkReached && !$effectObserved];
     }
 
-    /** @psalm-pure */
-    private static function evidencePath(string $family, string $callbackLog, string $containerCanary): string
-    {
-        return $family === 'server-side-request-forgery' || $family === 'cross-site-scripting'
-            ? '/proof/' . basename($callbackLog)
+    /**
+     * @param array<string, mixed> $input
+     * @psalm-pure
+     */
+    private static function evidencePath(
+        string $family,
+        string $callbackLog,
+        string $containerCanary,
+        array $input,
+    ): string {
+        if ($family === 'server-side-request-forgery' || $family === 'cross-site-scripting') {
+            return '/proof/' . basename($callbackLog);
+        }
+        return $family === 'path-traversal' && self::isDirectoryRead($input)
+            ? $containerCanary . '.listing-proof'
             : $containerCanary;
     }
 
@@ -1292,12 +1311,13 @@ final class Verifier
      */
     private static function pathPayloads(array $input, string $key, string $canary, string $controlCanary): array
     {
+        $globSuffix = strtolower((string) ($input['sink_api'] ?? '')) === 'glob' ? '/*' : '';
         return [[
-            'attack' => [$key => self::encodeInput($input, $canary)],
+            'attack' => [$key => self::encodeInput($input, $canary . $globSuffix)],
             'replay' => self::fileOperation($input) === 'read'
                 ? [$key => self::encodeInput($input, '/etc/passwd')]
                 : null,
-            'control' => [$key => self::encodeInput($input, $controlCanary)],
+            'control' => [$key => self::encodeInput($input, $controlCanary . $globSuffix)],
         ]];
     }
 
@@ -1343,14 +1363,16 @@ final class Verifier
         };
         $control = $issueType === 'TaintedUrlScheme' ? '/psalm-online-safe' : 'psalm-online-safe';
 
-        return array_map(
-            static fn(string $payload): array => [
-                'attack' => [$key => $payload],
+        $attempts = [];
+        foreach ($payloads as $index => $payload) {
+            $attemptCallback = $callback . '-' . $index;
+            $attempts[] = [
+                'attack' => [$key => str_replace($callback, $attemptCallback, $payload)],
                 'replay' => null,
                 'control' => [$key => $control],
-            ],
-            $payloads,
-        );
+            ];
+        }
+        return $attempts;
     }
 
     /**
@@ -1983,7 +2005,7 @@ final class Verifier
     private static function isDirectoryRead(array $input): bool
     {
         $api = is_string($input['sink_api'] ?? null) ? strtolower($input['sink_api']) : '';
-        return $api === 'scandir' || $api === 'opendir';
+        return $api === 'scandir' || $api === 'opendir' || $api === 'glob';
     }
 
     private static function prepareDirectoryOracle(string $directory, string $entry): void

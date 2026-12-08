@@ -1214,20 +1214,40 @@ final class Online
                 $dockerSlots,
                 $sonnetPlanner,
             );
-            $phases['verify'] = self::successfulPhase($phaseStarted);
+            $deferred = is_array($repositoryRun['verification_deferred'] ?? null)
+                ? $repositoryRun['verification_deferred']
+                : null;
+            $deferredReason = is_string($deferred['reason_code'] ?? null)
+                ? $deferred['reason_code']
+                : 'verify/deferred';
+            $deferredProcessed = is_int($deferred['processed_candidates'] ?? null)
+                ? $deferred['processed_candidates']
+                : count($findings);
+            $deferredRemaining = is_int($deferred['remaining_candidates'] ?? null)
+                ? $deferred['remaining_candidates']
+                : 0;
+            $phases['verify'] = $deferred === null
+                ? self::successfulPhase($phaseStarted)
+                : [
+                    'outcome' => 'partial',
+                    'duration_ms' => self::elapsedMilliseconds($phaseStarted),
+                    'reason_code' => $deferredReason,
+                    'processed_candidates' => $deferredProcessed,
+                    'remaining_candidates' => $deferredRemaining,
+                ];
             $repositoryRun['phases'] = $phases;
-            $repositoryRun['status'] = 'completed';
+            $repositoryRun['status'] = $deferred === null ? 'completed' : 'partially-verified';
             $repositoryRun['duration_ms'] = self::elapsedMilliseconds($repositoryStarted);
             $recorder->event('repository.verification.finished', [
                 'repository' => $target,
                 'lane' => $lane,
-                'outcome' => 'success',
+                'outcome' => $deferred === null ? 'success' : 'partial',
                 'duration_ms' => self::elapsedMilliseconds($phaseStarted),
                 'finding_count' => count($findings),
             ]);
             $recorder->event('repository.completed', [
                 'repository' => $target,
-                'outcome' => 'success',
+                'outcome' => $deferred === null ? 'success' : 'partially-verified',
                 'duration_ms' => self::elapsedMilliseconds($repositoryStarted),
                 'finding_count' => count($findings),
             ]);
@@ -1670,7 +1690,7 @@ final class Online
         string $artifacts,
         array $scannedFindings,
         ?string $revision,
-        array $repositoryRun,
+        array &$repositoryRun,
         array $repositoryErrors,
         Verifier $verifier,
         Fixer $fixer,
@@ -1736,13 +1756,16 @@ final class Online
                     $deferredReasonCode = $repositoryStackFailureDiagnostic !== null
                         ? 'verify/cached-repository-stack-failure'
                         : $verificationSkipReasonCode;
-                    $recorder->event('repository.verification.deferred', [
-                        'repository' => $target,
+                    $repositoryRun['verification_deferred'] = [
                         'reason_code' => $deferredReasonCode,
                         'processed_candidates' => count($findings),
                         'remaining_candidates' => count($scannedFindings) - count($findings),
                         'candidate_artifact' => $repositoryRun['candidate_artifact'] ?? null,
                         'diagnostic_id' => $repositoryStackFailureDiagnostic,
+                    ];
+                    $recorder->event('repository.verification.deferred', [
+                        'repository' => $target,
+                        ...$repositoryRun['verification_deferred'],
                     ]);
                     break;
                 }
@@ -2329,6 +2352,10 @@ final class Online
                 'repositories_failed' => count(array_filter(
                     $repositoryRuns,
                     static fn(array $repository): bool => ($repository['status'] ?? null) === 'failed',
+                )),
+                'repositories_partially_verified' => count(array_filter(
+                    $repositoryRuns,
+                    static fn(array $repository): bool => ($repository['status'] ?? null) === 'partially-verified',
                 )),
             ],
         ];
