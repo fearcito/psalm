@@ -257,7 +257,7 @@ final class Fixer
             ]);
             return ['operator' => 'html-debug-output-escape-v1', 'code' => implode('', $lines)];
         }
-        if (preg_match('/\b(?:echo|print)\b/i', $line) !== 1) {
+        if (preg_match('/\b(?:echo|print)\b|<\?=/i', $line) !== 1) {
             return null;
         }
         $escaped = "htmlspecialchars((string) " . $sinkExpression
@@ -279,6 +279,11 @@ final class Fixer
             && is_string($finding['static']['selected_text'] ?? null)
             && str_contains($line, $finding['static']['selected_text'])
         ) {
+            if (preg_match('/<\?=\s*(.*?)\s*\?>/s', $finding['static']['selected_text'], $shortEcho) === 1
+                && isset($shortEcho[1])
+            ) {
+                return trim($shortEcho[1]);
+            }
             return $finding['static']['selected_text'];
         }
         if (str_contains($line, $sourceExpression)) {

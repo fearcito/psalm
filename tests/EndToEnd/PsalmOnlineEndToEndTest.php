@@ -2339,6 +2339,18 @@ PHP);
         self::assertSame(1, substr_count($result['events'], 'composer install --no-interaction'));
     }
 
+    public function testOnlineInstrumentsShortEchoHtmlSinkReportedAcrossLines(): void
+    {
+        $result = $this->runOnlineStackFixture('short-echo-html');
+        $finding = $result['finding'];
+
+        self::assertSame('TaintedHtml', $finding['issue_type'] ?? null);
+        self::assertTrue($finding['verification']['exploited'] ?? false);
+        self::assertTrue($finding['fix']['proven'] ?? false);
+        self::assertSame('html-output-escape-v1', $finding['fix']['operator'] ?? null);
+        self::assertStringNotContainsString('Could not locate the reported sink', $result['events']);
+    }
+
     /** @param list<array<array-key, mixed>> $findings */
     private static function onlineProofOutput(array $findings): string
     {

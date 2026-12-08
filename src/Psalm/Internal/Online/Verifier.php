@@ -1516,7 +1516,7 @@ final class Verifier
             'TaintedSql' => '/(?:\b(?:mysqli_query|mysqli_real_query|mysqli_multi_query|pg_exec|pg_query'
                 . '|pg_send_query)\s*\(|->\s*(?:query|querySingle|exec|prepare|real_query|multi_query)\s*\()/i',
             'TaintedNosql' => '/(?:->\s*(?:find|findOne|aggregate|update|delete)|\b(?:find|query|aggregate))\s*\(/i',
-            'TaintedHtml', 'TaintedHtmlAttribute', 'TaintedUrlScheme' => '/\b(?:echo|print)\b/i',
+            'TaintedHtml', 'TaintedHtmlAttribute', 'TaintedUrlScheme' => '/\b(?:echo|print)\b|<\?=/i',
             'TaintedUnserialize' => '/\b(?:unserialize|igbinary_unserialize)\s*\(/i',
             default => throw new RuntimeException('Unsupported sink instrumentation type: ' . $issueType),
         };
