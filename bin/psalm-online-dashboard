@@ -172,6 +172,23 @@ final class PsalmOnlineDashboard
             }
             return;
         }
+        if ($name === 'repository.verification.budget_exhausted') {
+            $attempts = self::integer($event, 'attempts', 0);
+            $this->activity('verification budget exhausted after ' . $attempts . ' attempts; slot released');
+            return;
+        }
+        if ($name === 'repository.verification.circuit_opened') {
+            $status = self::integer($event, 'http_status', 0);
+            $this->activity('runtime circuit opened after repeated HTTP ' . $status . '; slot released');
+            return;
+        }
+        if ($name === 'finding.original_verification.skipped') {
+            $reasonCode = is_string($event['reason_code'] ?? null) ? $event['reason_code'] : null;
+            if ($reasonCode !== null) {
+                $this->verificationReasons[$reasonCode] = ($this->verificationReasons[$reasonCode] ?? 0) + 1;
+            }
+            return;
+        }
         if ($name === 'finding.original_verification.finished'
             || $name === 'finding.sonnet_verification.finished'
         ) {
@@ -558,6 +575,8 @@ final class PsalmOnlineDashboard
                 'verify/http-4xx' => 'HTTP 4xx',
                 'verify/http-5xx' => 'HTTP 5xx',
                 'verify/sink-not-reached' => 'sink missed',
+                'verify/repository-attempt-budget-exhausted' => 'budget skipped',
+                'verify/repository-runtime-circuit-open' => 'runtime skipped',
                 default => $reason,
             } . ' ' . number_format($count);
         }

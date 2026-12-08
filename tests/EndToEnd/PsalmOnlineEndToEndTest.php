@@ -306,6 +306,17 @@ SH;
                 'sink_reached' => true,
             ],
             [
+                'event' => 'repository.verification.budget_exhausted',
+                'repository' => 'acme/app',
+                'attempts' => 8,
+            ],
+            [
+                'event' => 'finding.original_verification.skipped',
+                'repository' => 'acme/app',
+                'finding' => 'finding-2',
+                'reason_code' => 'verify/repository-attempt-budget-exhausted',
+            ],
+            [
                 'event' => 'diagnostic.recorded',
                 'reason_code' => 'verify/failed',
             ],
@@ -356,6 +367,8 @@ SH;
             self::assertStringContainsString('Where to improve', $result->stdout);
             self::assertStringContainsString('1 tested · 1 reached sink', $result->stdout);
             self::assertStringContainsString('Reasons: exploited 1', $result->stdout);
+            self::assertStringContainsString('budget skipped 1', $result->stdout);
+            self::assertStringContainsString('verification budget exhausted after 8 attempts', $result->stdout);
         } finally {
             $filesystem->remove($workspace);
         }
