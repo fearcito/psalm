@@ -2647,6 +2647,26 @@ PHP);
         self::assertStringNotContainsString('fixture-password', $command);
     }
 
+    public function testOnlinePathReadIgnoresTheReflectedCanaryPath(): void
+    {
+        $result = $this->runOnlineStackFixture('path-read-reflected-path');
+        $matching = array_values(array_filter(
+            $result['findings'],
+            static fn(array $finding): bool => ($finding['issue_type'] ?? null) === 'TaintedFile',
+        ));
+        self::assertCount(1, $matching);
+        $finding = $matching[0];
+        $verification = $finding['verification'] ?? null;
+        self::assertIsArray($verification);
+
+        self::assertSame('TaintedFile', $finding['issue_type'] ?? null);
+        self::assertTrue($verification['attack_sink_reached'] ?? false);
+        self::assertTrue($verification['causal_effect_observed'] ?? false);
+        self::assertFalse($verification['control_effect_observed'] ?? true);
+        self::assertTrue($verification['benign_control_passed'] ?? false);
+        self::assertTrue($verification['exploited'] ?? false);
+    }
+
     public function testOnlineBoundsDiscoveryForAnUnservedController(): void
     {
         $result = $this->runOnlineStackFixture('unserved-controller', ['--verify-timeout=3']);
@@ -2700,7 +2720,11 @@ PHP);
 
     /**
      * @param list<string> $extraArguments
-     * @return array{finding: array<array-key, mixed>, events: string}
+     * @return array{
+     *     finding: array<array-key, mixed>,
+     *     findings: list<array<array-key, mixed>>,
+     *     events: string
+     * }
      */
     private function runOnlineStackFixture(string $name, array $extraArguments = []): array
     {
@@ -2745,7 +2769,8 @@ PHP);
             self::assertIsArray($findings);
             $finding = $findings[0] ?? null;
             self::assertIsArray($finding);
-            return ['finding' => $finding, 'events' => $events];
+            /** @var list<array<array-key, mixed>> $findings */
+            return ['finding' => $finding, 'findings' => $findings, 'events' => $events];
         } finally {
             $filesystem->remove($workspace);
         }

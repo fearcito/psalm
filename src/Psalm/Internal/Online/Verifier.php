@@ -1947,8 +1947,9 @@ final class Verifier
         }
 
         $operation = self::fileOperation($input);
+        $contents = $operation === 'read' ? self::pathReadMarker($nonce) : $nonce;
         if (($operation === 'read' || $operation === 'delete')
-            && file_put_contents($canary, $nonce) === false
+            && file_put_contents($canary, $contents) === false
         ) {
             throw new RuntimeException('Could not create the filesystem attack oracle');
         }
@@ -1957,6 +1958,12 @@ final class Verifier
         ) {
             throw new RuntimeException('Could not create the filesystem control oracle');
         }
+    }
+
+    /** @psalm-pure */
+    private static function pathReadMarker(string $nonce): string
+    {
+        return hash('sha256', 'psalm-online-path-read:' . $nonce);
     }
 
     /** @param array<string, mixed> $input */
@@ -2137,8 +2144,9 @@ final class Verifier
         if ($family === 'path-traversal') {
             $operation = self::fileOperation($input);
             if ($operation === 'read') {
-                $observed = str_contains($response, $nonce);
-                return [$observed, $observed ? $nonce : null];
+                $marker = self::pathReadMarker($nonce);
+                $observed = str_contains($response, $marker);
+                return [$observed, $observed ? $marker : null];
             }
             if ($operation === 'write') {
                 $observed = $this->awaitFile($canary);
