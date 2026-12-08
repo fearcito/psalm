@@ -4,12 +4,17 @@ declare(strict_types=1);
 
 namespace Psalm\Internal\Online;
 
-use function array_map;
 use function count;
 use function is_array;
 use function is_int;
 use function is_string;
 use function max;
+use function str_contains;
+use function str_replace;
+use function str_starts_with;
+use function strtolower;
+use function substr_count;
+use function trim;
 use function usort;
 
 /**
@@ -64,6 +69,7 @@ final class VerificationPriority
                 'finding' => $finding,
                 'position' => $position,
                 'score' => $learnedScore > 0 ? 2_000 + $learnedScore : self::findingScore($finding),
+                'learned' => $learnedScore > 0,
             ];
         }
         usort(
@@ -71,7 +77,38 @@ final class VerificationPriority
             static fn(array $left, array $right): int => $right['score'] <=> $left['score']
                 ?: $left['position'] <=> $right['position'],
         );
-        return array_map(static fn(array $item): array => $item['finding'], $ranked);
+
+        $prioritized = [];
+        $buckets = [];
+        $bucketOrder = [];
+        foreach ($ranked as $item) {
+            if ($item['learned']) {
+                $prioritized[] = $item['finding'];
+                continue;
+            }
+            $finding = $item['finding'];
+            $type = is_string($finding['issue_type'] ?? null) ? $finding['issue_type'] : 'finding';
+            if (!isset($buckets[$type])) {
+                $buckets[$type] = [];
+                $bucketOrder[] = $type;
+            }
+            $buckets[$type][] = $finding;
+        }
+        $positions = [];
+        do {
+            $added = false;
+            foreach ($bucketOrder as $type) {
+                $position = $positions[$type] ?? 0;
+                if (!isset($buckets[$type][$position])) {
+                    continue;
+                }
+                $prioritized[] = $buckets[$type][$position];
+                $positions[$type] = $position + 1;
+                $added = true;
+            }
+        } while ($added);
+
+        return $prioritized;
     }
 
     /**
@@ -81,6 +118,38 @@ final class VerificationPriority
     private static function findingScore(array $finding): int
     {
         $type = is_string($finding['issue_type'] ?? null) ? $finding['issue_type'] : '';
-        return self::WEIGHTS[$type] ?? 100;
+        $score = self::WEIGHTS[$type] ?? 100;
+        $input = is_array($finding['input'] ?? null) ? $finding['input'] : [];
+        $endpoint = is_string($input['endpoint_file'] ?? null)
+            ? $input['endpoint_file']
+            : (is_string($finding['file'] ?? null) ? $finding['file'] : '');
+        $endpoint = trim(strtolower(str_replace('\\', '/', $endpoint)), '/');
+        if ($endpoint === '') {
+            return $score;
+        }
+        if (substr_count($endpoint, '/') === 0) {
+            $score += 100;
+        }
+        foreach (['public/', 'public_html/', 'web/', 'www/', 'htdocs/', 'html/'] as $documentRoot) {
+            if (str_starts_with($endpoint, $documentRoot)) {
+                $score += 120;
+                break;
+            }
+        }
+        $wrappedEndpoint = '/' . $endpoint . '/';
+        foreach (['/src/', '/lib/', '/classes/', '/app/http/controllers/'] as $sourceDirectory) {
+            if (str_contains($wrappedEndpoint, $sourceDirectory)) {
+                $score -= 120;
+                break;
+            }
+        }
+        $testDirectories = ['/test/', '/tests/', '/spec/', '/fixture/', '/fixtures/', '/vendor/', '/node_modules/'];
+        foreach ($testDirectories as $testDirectory) {
+            if (str_contains($wrappedEndpoint, $testDirectory)) {
+                $score -= 300;
+                break;
+            }
+        }
+        return max(0, $score);
     }
 }

@@ -15,6 +15,7 @@ use function Amp\Socket\connect;
 use function Amp\delay;
 use function abs;
 use function array_filter;
+use function array_keys;
 use function array_map;
 use function array_slice;
 use function array_splice;
@@ -42,7 +43,10 @@ use function json_encode;
 use function ltrim;
 use function max;
 use function microtime;
+use function min;
 use function preg_match;
+use function preg_match_all;
+use function preg_quote;
 use function preg_replace;
 use function preg_split;
 use function random_bytes;
@@ -67,6 +71,7 @@ use const DIRECTORY_SEPARATOR;
 use const JSON_THROW_ON_ERROR;
 use const JSON_UNESCAPED_SLASHES;
 use const PHP_QUERY_RFC3986;
+use const PREG_SET_ORDER;
 use const T_INLINE_HTML;
 use const T_OPEN_TAG;
 use const T_OPEN_TAG_WITH_ECHO;
@@ -94,6 +99,8 @@ use const T_OPEN_TAG_WITH_ECHO;
 final class Verifier
 {
     private const MAX_RAW_RESPONSE_BYTES = 8_000;
+    private const MAX_ROUTE_PROBE_SECONDS = 8.0;
+    private const MAX_ROUTE_REQUEST_SECONDS = 1.5;
 
     public function __construct(
         private readonly StackLauncher $stackLauncher,
@@ -113,12 +120,26 @@ final class Verifier
      *     method: 'GET'|'POST',
      *     endpoint: string,
      *     route_resolution: 'probe'|'repository-path',
+     *     route_probe: array{
+     *         reason: 'explicit-request-path'|'token-observed'|'stable-http-miss'|'deadline',
+     *         elapsed_ms: int,
+     *         attempts: int,
+     *         statuses: array<string, int>
+     *     },
      *     attack_parameters: array<string, string>,
      *     attack_attempts: int,
      *     control_parameters: array<string, string>,
      *     attack_response_sha256: string,
      *     control_response_sha256: string,
+     *     http_status: int|null,
      *     reflection: array{parameters: array<string, string>, evidence: ?string, response_sha256: string}|null,
+     *     authentication?: array{
+     *         method: 'POST',
+     *         path: string,
+     *         credential_field: string,
+     *         cookie_names: list<string>,
+     *         source: 'same-entrypoint-literal'
+     *     },
      *     proof: array{
      *         command: string,
      *         command_redacted: false,
@@ -200,7 +221,12 @@ final class Verifier
                     'http://localhost:' . (string) ($stack->metadata['container_port'] ?? 80) . '/',
                     $callableName,
                 );
-                [$method, $path, $routeResolution] = $this->requestTarget($stack, $entrypoint, $probe, $input);
+                [$method, $path, $routeResolution, $routeProbe] = $this->requestTarget(
+                    $stack,
+                    $entrypoint,
+                    $probe,
+                    $input,
+                );
                 $oracle = [
                     'sink' => $sinkMarker,
                     'canary' => $canary,
@@ -208,6 +234,17 @@ final class Verifier
                     'callback' => $callbackLog,
                     'nonce' => $nonce,
                 ];
+                $authentication = $this->authenticateSameEndpoint($stack->port, $path, $root, $entrypoint);
+                if ($authentication !== null) {
+                    $input['authenticated_cookies'] = $authentication['cookies'];
+                    $input['authentication'] = [
+                        'method' => 'POST',
+                        'path' => $authentication['path'],
+                        'credential_field' => $authentication['credential_field'],
+                        'cookie_names' => array_keys($authentication['cookies']),
+                        'source' => 'same-entrypoint-literal',
+                    ];
+                }
                 $attemptResult = $this->executeAttempts(
                     $stack,
                     $method,
@@ -230,6 +267,7 @@ final class Verifier
                     $method,
                     $path,
                     $routeResolution,
+                    $routeProbe,
                     $attemptResult,
                 );
             } finally {
@@ -251,6 +289,12 @@ final class Verifier
      * @param AttemptResult $result
      * @param 'GET'|'POST' $method
      * @param 'probe'|'repository-path' $routeResolution
+     * @param array{
+     *     reason: 'explicit-request-path'|'token-observed'|'stable-http-miss'|'deadline',
+     *     elapsed_ms: int,
+     *     attempts: int,
+     *     statuses: array<string, int>
+     * } $routeProbe
      * @return array{
      *     exploited: bool,
      *     causal_effect_observed: bool,
@@ -261,12 +305,26 @@ final class Verifier
      *     method: 'GET'|'POST',
      *     endpoint: string,
      *     route_resolution: 'probe'|'repository-path',
+     *     route_probe: array{
+     *         reason: 'explicit-request-path'|'token-observed'|'stable-http-miss'|'deadline',
+     *         elapsed_ms: int,
+     *         attempts: int,
+     *         statuses: array<string, int>
+     *     },
      *     attack_parameters: array<string, string>,
      *     attack_attempts: int,
      *     control_parameters: array<string, string>,
      *     attack_response_sha256: string,
      *     control_response_sha256: string,
+     *     http_status: int|null,
      *     reflection: array{parameters: array<string, string>, evidence: ?string, response_sha256: string}|null,
+     *     authentication?: array{
+     *         method: 'POST',
+     *         path: string,
+     *         credential_field: string,
+     *         cookie_names: list<string>,
+     *         source: 'same-entrypoint-literal'
+     *     },
      *     proof: array{command: string, command_redacted: false, stdout: string, output_safety: 'oracle-proof'},
      *     nonce: string,
      *     stack: array<string, scalar|null>
@@ -284,6 +342,7 @@ final class Verifier
         string $method,
         string $path,
         string $routeResolution,
+        array $routeProbe,
         array $result,
     ): array {
         [
@@ -342,6 +401,16 @@ final class Verifier
             self::evidencePath($family, $callbackLog, $containerCanary),
             $reflection,
         );
+        /**
+         * @var array{
+         *     method: 'POST',
+         *     path: string,
+         *     credential_field: string,
+         *     cookie_names: list<string>,
+         *     source: 'same-entrypoint-literal'
+         * }|null $authentication
+         */
+        $authentication = is_array($input['authentication'] ?? null) ? $input['authentication'] : null;
 
         return [
             'exploited' => $attackSinkReached && $effectObserved && $controlPassed,
@@ -353,16 +422,21 @@ final class Verifier
             'method' => $method,
             'endpoint' => $path,
             'route_resolution' => $routeResolution,
+            'route_probe' => $routeProbe,
             'attack_parameters' => $attack,
             'attack_attempts' => $attackIndex + 1,
             'control_parameters' => $attempt['control'],
             'attack_response_sha256' => hash('sha256', $attackResponse),
             'control_response_sha256' => hash('sha256', $controlResponse),
+            'http_status' => self::responseStatus($attackResponse),
             'reflection' => $reflection === null ? null : [
                 'parameters' => $reflection['parameters'],
                 'evidence' => $reflection['evidence'],
                 'response_sha256' => hash('sha256', $reflection['response']),
             ],
+            ...$authentication !== null
+                ? ['authentication' => $authentication]
+                : [],
             'proof' => [
                 'command' => $proofCommand,
                 'command_redacted' => false,
@@ -490,6 +564,101 @@ final class Verifier
     }
 
     /**
+     * Log in through a same-file session gate using a credential literal committed in the endpoint. The login is
+     * sent to the application itself and only its resulting session cookie is reused; no session state is forged.
+     *
+     * @return array{path: string, credential_field: string, cookies: non-empty-array<string, string>}|null
+     */
+    private function authenticateSameEndpoint(int $port, string $path, string $root, string $entrypoint): ?array
+    {
+        $credential = self::sameEndpointCredential($root, $entrypoint);
+        if ($credential === null) {
+            return null;
+        }
+        $loginPath = explode('?', $path, 2)[0];
+        $response = $this->request(
+            $port,
+            'POST',
+            $loginPath,
+            [$credential['field'] => $credential['value']],
+            [],
+        );
+        $cookies = self::responseCookies($response);
+        if ($cookies === []) {
+            return null;
+        }
+
+        return [
+            'path' => $loginPath,
+            'credential_field' => $credential['field'],
+            'cookies' => $cookies,
+        ];
+    }
+
+    /** @return array{field: string, value: string}|null */
+    private static function sameEndpointCredential(string $root, string $entrypoint): ?array
+    {
+        $rootPath = realpath($root);
+        $file = realpath($root . DIRECTORY_SEPARATOR . $entrypoint);
+        if ($rootPath === false
+            || $file === false
+            || !str_starts_with($file, $rootPath . DIRECTORY_SEPARATOR)
+        ) {
+            return null;
+        }
+        $code = file_get_contents($file);
+        if (!is_string($code)
+            || preg_match(
+                '/(?:!\s*isset\s*\(\s*|empty\s*\(\s*)\$_SESSION\s*\[\s*([\'\"])[^\'\"]+\1\s*\]/',
+                $code,
+            ) !== 1
+        ) {
+            return null;
+        }
+
+        $requestField = '\$_(?:POST|REQUEST)\s*\[\s*([\'\"])([A-Za-z0-9_.-]+)\1\s*\]';
+        if (preg_match(
+            '/' . $requestField . '\s*={2,3}\s*([\'\"])([^\'\"\r\n]+)\3/',
+            $code,
+            $literal,
+        ) === 1 && isset($literal[2], $literal[4])) {
+            return ['field' => $literal[2], 'value' => $literal[4]];
+        }
+        if (preg_match('/' . $requestField . '\s*={2,3}\s*\$([A-Za-z_][A-Za-z0-9_]*)/', $code, $variable) !== 1
+            || !isset($variable[2], $variable[3])
+        ) {
+            return null;
+        }
+        $assignment = '/\$' . preg_quote($variable[3], '/') . '\s*=\s*([\'\"])([^\'\"\r\n]+)\1\s*;/';
+        if (preg_match($assignment, $code, $value) !== 1 || !isset($value[2])) {
+            return null;
+        }
+
+        return ['field' => $variable[2], 'value' => $value[2]];
+    }
+
+    /**
+     * @return array<string, string>
+     * @psalm-pure
+     */
+    private static function responseCookies(string $response): array
+    {
+        preg_match_all(
+            '/^Set-Cookie:\s*([A-Za-z0-9_.-]+)=([^;\r\n]*)/mi',
+            $response,
+            $matches,
+            PREG_SET_ORDER,
+        );
+        $cookies = [];
+        foreach ($matches as $match) {
+            if (isset($match[1], $match[2]) && $match[2] !== '') {
+                $cookies[$match[1]] = $match[2];
+            }
+        }
+        return $cookies;
+    }
+
+    /**
      * @param array<string, mixed> $input
      * @psalm-pure
      */
@@ -502,16 +671,32 @@ final class Verifier
 
     /**
      * @param array<string, mixed> $input
-     * @return array{'GET'|'POST', string, 'probe'|'repository-path'}
+     * @return array{
+     *     'GET'|'POST',
+     *     string,
+     *     'probe'|'repository-path',
+     *     array{
+     *         reason: 'explicit-request-path'|'token-observed'|'stable-http-miss'|'deadline',
+     *         elapsed_ms: int,
+     *         attempts: int,
+     *         statuses: array<string, int>
+     *     }
+     * }
      */
     private function requestTarget(RunningStack $stack, string $entrypoint, string $probe, array $input): array
     {
         $method = ($input['method'] ?? $input['superglobal'] ?? 'GET') === 'POST' ? 'POST' : 'GET';
         if (is_string($input['request_path'] ?? null) && str_starts_with($input['request_path'], '/')) {
             $requestedPath = $input['request_path'];
-            return [$method, $requestedPath, 'repository-path'];
+            return [$method, $requestedPath, 'repository-path', [
+                'reason' => 'explicit-request-path',
+                'elapsed_ms' => 0,
+                'attempts' => 0,
+                'statuses' => [],
+            ]];
         }
-        $path = $this->servedPath($stack->port, $entrypoint, $probe);
+        $routeProbe = $this->servedPath($stack->port, $entrypoint, $probe);
+        $path = $routeProbe['path'];
         $routeResolution = 'probe';
         if ($path === null) {
             $routeResolution = 'repository-path';
@@ -527,7 +712,8 @@ final class Verifier
             $path .= '?' . http_build_query($query, '', '&', PHP_QUERY_RFC3986);
         }
 
-        return [$method, $path, $routeResolution];
+        unset($routeProbe['path']);
+        return [$method, $path, $routeResolution, $routeProbe];
     }
 
     /** @psalm-pure */
@@ -541,9 +727,18 @@ final class Verifier
      * (`COPY ./app/ /var/www/html`), so the probe next to the entrypoint is requested below each suffix of the
      * entrypoint's directory, longest first, until PHP answers with the token. The wait also covers applications
      * that accept connections before they serve requests.
+     *
+     * @return array{
+     *     path: string|null,
+     *     reason: 'token-observed'|'stable-http-miss'|'deadline',
+     *     elapsed_ms: int,
+     *     attempts: int,
+     *     statuses: array<string, int>
+     * }
      */
-    private function servedPath(int $port, string $entrypoint, string $probe): ?string
+    private function servedPath(int $port, string $entrypoint, string $probe): array
     {
+        $started = microtime(true);
         $token = self::probeToken(substr(basename($probe, '.php'), strlen('psalm-online-probe-')));
         $directories = array_values(array_filter(
             explode('/', dirname(str_replace('\\', '/', $entrypoint))),
@@ -555,24 +750,76 @@ final class Verifier
             $prefixes[] = $prefix === '' ? '/' : '/' . self::urlPath($prefix) . '/';
         }
 
-        $deadline = microtime(true) + (float) ($this->timeout * 4);
+        $deadline = $started + min(self::MAX_ROUTE_PROBE_SECONDS, max(1.0, (float) $this->timeout));
+        $attempts = 0;
+        $statuses = [];
         do {
+            $retry = false;
             foreach ($prefixes as $prefix) {
+                $candidate = $prefix . rawurlencode(basename($probe));
+                $remaining = $deadline - microtime(true);
+                if ($remaining <= 0.0) {
+                    break 2;
+                }
+                $attempts++;
                 try {
-                    $response = $this->request($port, 'GET', $prefix . rawurlencode(basename($probe)), [], []);
+                    $response = $this->request(
+                        $port,
+                        'GET',
+                        $candidate,
+                        [],
+                        [],
+                        min(self::MAX_ROUTE_REQUEST_SECONDS, $remaining),
+                    );
                 } catch (Throwable) {
+                    $retry = true;
                     continue;
                 }
-                if (preg_match('#^HTTP/1\.[01] 200 #', $response) === 1
+                $status = self::responseStatus($response);
+                if ($status !== null) {
+                    $statuses[$candidate] = $status;
+                    $retry = $retry || $status >= 500;
+                }
+                if ($status === 200
                     && str_contains($response, $token)
                 ) {
-                    return $prefix . self::urlPath(basename($entrypoint));
+                    return [
+                        'path' => $prefix . self::urlPath(basename($entrypoint)),
+                        'reason' => 'token-observed',
+                        'elapsed_ms' => (int) ((microtime(true) - $started) * 1_000.0),
+                        'attempts' => $attempts,
+                        'statuses' => $statuses,
+                    ];
                 }
+            }
+            if (!$retry) {
+                return [
+                    'path' => null,
+                    'reason' => 'stable-http-miss',
+                    'elapsed_ms' => (int) ((microtime(true) - $started) * 1_000.0),
+                    'attempts' => $attempts,
+                    'statuses' => $statuses,
+                ];
             }
             delay(0.5);
         } while (microtime(true) < $deadline);
 
-        return null;
+        return [
+            'path' => null,
+            'reason' => 'deadline',
+            'elapsed_ms' => (int) ((microtime(true) - $started) * 1_000.0),
+            'attempts' => $attempts,
+            'statuses' => $statuses,
+        ];
+    }
+
+    /** @psalm-pure */
+    private static function responseStatus(string $response): ?int
+    {
+        if (preg_match('/^HTTP\/1\.[01]\s+(\d{3})\b/', $response, $match) !== 1 || !isset($match[1])) {
+            return null;
+        }
+        return (int) $match[1];
     }
 
     /**
@@ -1295,18 +1542,41 @@ final class Verifier
      * @param array<string, string> $parameters
      * @param array<string, mixed> $input
      */
-    private function request(int $port, string $method, string $path, array $parameters, array $input): string
-    {
+    private function request(
+        int $port,
+        string $method,
+        string $path,
+        array $parameters,
+        array $input,
+        ?float $timeout = null,
+    ): string {
         $encoded = http_build_query($parameters, '', '&', PHP_QUERY_RFC3986);
         $body = $method === 'POST' ? $encoded : '';
         $target = $path . ($method === 'GET' && $encoded !== '' ? '?' . $encoded : '');
         $request = $method . ' ' . $target . " HTTP/1.0\r\n"
             . 'Host: 127.0.0.1:' . $port . "\r\n"
             . "Connection: close\r\n";
-        $cookies = is_array($input['required_cookies'] ?? null) ? $input['required_cookies'] : [];
+        $cookies = [];
+        /** @var mixed $cookie */
+        foreach (is_array($input['required_cookies'] ?? null) ? $input['required_cookies'] : [] as $cookie) {
+            if (is_string($cookie) && $cookie !== '') {
+                $cookies[$cookie] = 'psalm-online';
+            }
+        }
+        /** @var mixed $authenticatedCookies */
+        $authenticatedCookies = $input['authenticated_cookies'] ?? null;
+        if (is_array($authenticatedCookies)) {
+            /** @var mixed $value */
+            foreach ($authenticatedCookies as $cookie => $value) {
+                if (is_string($cookie) && $cookie !== '' && is_string($value)) {
+                    $cookies[$cookie] = $value;
+                }
+            }
+        }
         if ($cookies !== []) {
             $request .= 'Cookie: ' . implode('; ', array_map(
-                static fn(mixed $cookie): string => (string) $cookie . '=psalm-online',
+                static fn(string $cookie, string $value): string => $cookie . '=' . $value,
+                array_keys($cookies),
                 $cookies,
             )) . "\r\n";
         }
@@ -1316,11 +1586,12 @@ final class Verifier
         }
         $request .= "\r\n" . $body;
 
-        $socket = connect('127.0.0.1:' . $port, cancellation: new TimeoutCancellation($this->timeout));
+        $timeout ??= (float) $this->timeout;
+        $socket = connect('127.0.0.1:' . $port, cancellation: new TimeoutCancellation($timeout));
         $socket->write($request);
         $socket->end();
 
-        return buffer($socket, new TimeoutCancellation($this->timeout), 1_048_576);
+        return buffer($socket, new TimeoutCancellation($timeout), 1_048_576);
     }
 
     /**
@@ -1343,10 +1614,27 @@ final class Verifier
     ): string {
         $url = 'http://${TARGET_HOST}:' . $port . $path;
         $parts = $defineHost ? ['TARGET_HOST="${TARGET_HOST:-127.0.0.1}";'] : [];
+        $authentication = is_array($input['authentication'] ?? null) ? $input['authentication'] : null;
+        if ($authentication !== null
+            && is_string($authentication['path'] ?? null)
+            && is_string($authentication['credential_field'] ?? null)
+        ) {
+            $parts[] = 'PSALM_ONLINE_COOKIE_JAR="${PSALM_ONLINE_COOKIE_JAR:-$(mktemp)}";';
+            $parts[] = 'curl -sS --globoff --max-time ' . $timeout
+                . ' --request POST --cookie-jar "$PSALM_ONLINE_COOKIE_JAR" --output /dev/null'
+                . ' --header ' . self::shellQuote('Content-Type: application/x-www-form-urlencoded')
+                . ' --data-urlencode "' . $authentication['credential_field']
+                . '=${PSALM_ONLINE_AUTH_VALUE:?set PSALM_ONLINE_AUTH_VALUE to the credential committed in '
+                . 'the endpoint}"'
+                . ' --url "http://${TARGET_HOST}:' . $port . $authentication['path'] . '";';
+        }
         $parts[] = 'curl -sS --globoff --max-time ' . $timeout;
         $parts[] = '--request ' . $method;
         $parts[] = '--include';
         $parts[] = '--url "' . $url . '"';
+        if ($authentication !== null) {
+            $parts[] = '--cookie "$PSALM_ONLINE_COOKIE_JAR"';
+        }
         $cookies = is_array($input['required_cookies'] ?? null) ? $input['required_cookies'] : [];
         if ($cookies !== []) {
             $parts[] = '--header ' . self::shellQuote('Cookie: ' . implode('; ', array_map(

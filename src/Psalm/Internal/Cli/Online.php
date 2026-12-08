@@ -118,6 +118,9 @@ use const STDERR;
  */
 final class Online
 {
+    private const MAX_DYNAMIC_FINDINGS_PER_REPOSITORY = 8;
+    private const MAX_DYNAMIC_FINDINGS_PER_PRODUCTIVE_REPOSITORY = 24;
+
     /**
      * @param array<int, string> $argv
      * @psalm-cli-only
@@ -1610,6 +1613,11 @@ final class Online
     ): array {
         $findings = [];
         $repositoryStackFailureDiagnostic = null;
+        $runtimeCircuitOpen = false;
+        $unhealthyStatuses = [];
+        $verificationAttempts = 0;
+        $repositoryExploited = false;
+        $budgetEventRecorded = false;
         $laneLock = null;
         $dockerLock = null;
         try {
@@ -1629,6 +1637,22 @@ final class Online
             }
             foreach ($scannedFindings as $finding) {
                 $fingerprint = is_string($finding['fingerprint'] ?? null) ? $finding['fingerprint'] : null;
+                $attemptLimit = $repositoryExploited
+                    ? self::MAX_DYNAMIC_FINDINGS_PER_PRODUCTIVE_REPOSITORY
+                    : self::MAX_DYNAMIC_FINDINGS_PER_REPOSITORY;
+                $budgetExhausted = !$options->staticOnly && $verificationAttempts >= $attemptLimit;
+                $verificationSkipReasonCode = $runtimeCircuitOpen
+                    ? 'verify/repository-runtime-circuit-open'
+                    : ($budgetExhausted ? 'verify/repository-attempt-budget-exhausted' : null);
+                if ($budgetExhausted && !$budgetEventRecorded) {
+                    $budgetEventRecorded = true;
+                    $recorder->event('repository.verification.budget_exhausted', [
+                        'repository' => $target,
+                        'reason_code' => 'verify/repository-attempt-budget-exhausted',
+                        'attempts' => $verificationAttempts,
+                        'limit' => $attemptLimit,
+                    ]);
+                }
                 $recorder->event('finding.started', [
                     'repository' => $target,
                     'finding' => $fingerprint,
@@ -1648,14 +1672,37 @@ final class Online
                     $recorder,
                     $localTarget,
                     $repositoryStackFailureDiagnostic,
+                    $verificationSkipReasonCode,
                 );
+                if ($verificationSkipReasonCode === null && !$options->staticOnly) {
+                    $verificationAttempts++;
+                }
                 $verification = is_array($processed['verification'] ?? null)
                     ? $processed['verification']
                     : [];
+                if (($verification['exploited'] ?? false) === true) {
+                    $repositoryExploited = true;
+                }
                 if (($verification['repository_stack_failure'] ?? false) === true
                     && is_string($processed['diagnostic_id'] ?? null)
                 ) {
                     $repositoryStackFailureDiagnostic = $processed['diagnostic_id'];
+                }
+                $sinkReached = ($verification['attack_sink_reached'] ?? false) === true;
+                $httpStatus = is_int($verification['http_status'] ?? null) ? $verification['http_status'] : null;
+                if ($sinkReached) {
+                    $unhealthyStatuses = [];
+                } elseif ($httpStatus !== null && $httpStatus >= 500) {
+                    $unhealthyStatuses[$httpStatus] = ($unhealthyStatuses[$httpStatus] ?? 0) + 1;
+                    if ($unhealthyStatuses[$httpStatus] >= 3 && !$runtimeCircuitOpen) {
+                        $runtimeCircuitOpen = true;
+                        $recorder->event('repository.verification.circuit_opened', [
+                            'repository' => $target,
+                            'reason_code' => 'verify/repository-runtime-circuit-open',
+                            'http_status' => $httpStatus,
+                            'attempts' => $unhealthyStatuses[$httpStatus],
+                        ]);
+                    }
                 }
                 $evolution->observe($processed);
                 $findings[] = $processed;
@@ -1699,6 +1746,7 @@ final class Online
         RunRecorder $recorder,
         bool $allowDeclaredCompose,
         ?string $repositoryStackFailureDiagnostic,
+        ?string $verificationSkipReasonCode,
     ): array {
         $finding['repository'] = $repository;
         if ($revision !== null) {
@@ -1708,6 +1756,32 @@ final class Online
         $findingArtifacts = $artifacts . DIRECTORY_SEPARATOR . substr(hash('sha256', $repository), 0, 16)
             . DIRECTORY_SEPARATOR . $fingerprint;
         RepositoryManager::makeDirectory($findingArtifacts);
+
+        if ($verificationSkipReasonCode !== null) {
+            $reason = $verificationSkipReasonCode === 'verify/repository-runtime-circuit-open'
+                ? 'repository-runtime-unhealthy'
+                : 'repository-attempt-budget-exhausted';
+            $finding['verification'] = [
+                'exploited' => false,
+                'causal_effect_observed' => false,
+                'benign_control_passed' => false,
+                'supported' => true,
+                'skipped' => true,
+                'reason' => $reason,
+                'reason_code' => $verificationSkipReasonCode,
+            ];
+            $finding['fix'] = [
+                'available' => false,
+                'proven' => false,
+                'reason' => 'verification-skipped',
+            ];
+            $recorder->event('finding.original_verification.skipped', [
+                'repository' => $repository,
+                'finding' => $fingerprint,
+                'reason_code' => $verificationSkipReasonCode,
+            ]);
+            return self::persistFinding($findingArtifacts, $finding);
+        }
 
         if ($repositoryStackFailureDiagnostic !== null) {
             $finding['verification'] = [
@@ -1781,7 +1855,11 @@ final class Online
                 'repository' => $repository,
                 'finding' => $fingerprint,
                 'outcome' => $originalProof['exploited'] === true ? 'exploited' : 'not-reproduced',
+                'reason_code' => self::verificationReasonCode($originalProof),
                 'sink_reached' => $originalProof['attack_sink_reached'],
+                'http_status' => $originalProof['http_status'],
+                'route_probe_reason' => $originalProof['route_probe']['reason'],
+                'route_probe_elapsed_ms' => $originalProof['route_probe']['elapsed_ms'],
                 'duration_ms' => self::elapsedMilliseconds($verificationStarted),
             ]);
             $originalProof['strategy'] = 'deterministic';
@@ -1807,7 +1885,11 @@ final class Online
                     'repository' => $repository,
                     'finding' => $fingerprint,
                     'outcome' => $sonnetProof['exploited'] === true ? 'exploited' : 'not-reproduced',
+                    'reason_code' => self::verificationReasonCode($sonnetProof),
                     'sink_reached' => $sonnetProof['attack_sink_reached'],
+                    'http_status' => $sonnetProof['http_status'],
+                    'route_probe_reason' => $sonnetProof['route_probe']['reason'],
+                    'route_probe_elapsed_ms' => $sonnetProof['route_probe']['elapsed_ms'],
                     'duration_ms' => self::elapsedMilliseconds($sonnetStarted),
                 ]);
                 $finding['verification_attempts'] = [
@@ -1948,6 +2030,36 @@ final class Online
             }
             return self::persistFinding($findingArtifacts, $finding);
         }
+    }
+
+    /**
+     * @param array<string, mixed> $proof
+     * @psalm-pure
+     */
+    private static function verificationReasonCode(array $proof): string
+    {
+        if (($proof['exploited'] ?? false) === true) {
+            return 'verify/exploited';
+        }
+        if (($proof['attack_sink_reached'] ?? false) === true) {
+            return 'verify/sink-reached-no-causal-effect';
+        }
+        $status = is_int($proof['http_status'] ?? null) ? $proof['http_status'] : null;
+        if ($status !== null && $status >= 500) {
+            return 'verify/http-5xx';
+        }
+        $routeProbe = is_array($proof['route_probe'] ?? null) ? $proof['route_probe'] : [];
+        $routeReason = is_string($routeProbe['reason'] ?? null) ? $routeProbe['reason'] : null;
+        if ($routeReason === 'deadline') {
+            return 'verify/route-probe-deadline';
+        }
+        if ($routeReason === 'stable-http-miss') {
+            return 'verify/route-not-served';
+        }
+        if ($status !== null && $status >= 400) {
+            return 'verify/http-4xx';
+        }
+        return 'verify/sink-not-reached';
     }
 
     /** @psalm-pure */

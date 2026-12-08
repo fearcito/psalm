@@ -22,6 +22,7 @@ use function Amp\delay;
 use function array_filter;
 use function array_key_first;
 use function array_keys;
+use function array_map;
 use function array_slice;
 use function array_values;
 use function base64_encode;
@@ -122,14 +123,32 @@ final class StackLauncher
         if (!is_string($browserHost) || $browserHost === '' || !is_int($containerPort)) {
             throw new RuntimeException('operational-failure: verification stack has no browser endpoint');
         }
-        $cookies = is_array($input['required_cookies'] ?? null)
-            ? array_values(array_filter($input['required_cookies'], is_string(...)))
-            : [];
+        $cookies = [];
+        /** @var mixed $cookie */
+        foreach (is_array($input['required_cookies'] ?? null) ? $input['required_cookies'] : [] as $cookie) {
+            if (is_string($cookie) && $cookie !== '') {
+                $cookies[$cookie] = 'psalm-online';
+            }
+        }
+        /** @var mixed $authenticatedCookies */
+        $authenticatedCookies = $input['authenticated_cookies'] ?? null;
+        if (is_array($authenticatedCookies)) {
+            /** @var mixed $value */
+            foreach ($authenticatedCookies as $cookie => $value) {
+                if (is_string($cookie) && $cookie !== '' && is_string($value)) {
+                    $cookies[$cookie] = $value;
+                }
+            }
+        }
         $plan = base64_encode(json_encode([
             'url' => 'http://' . $browserHost . ':' . $containerPort . $path,
             'method' => $method,
             'parameters' => $parameters,
-            'cookies' => $cookies,
+            'cookies' => array_map(
+                static fn(string $name, string $value): array => ['name' => $name, 'value' => $value],
+                array_keys($cookies),
+                $cookies,
+            ),
         ], JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
         $image = $this->browserImage($buildDirectory, $root);
         $result = $this->processRunner->run(
@@ -379,7 +398,7 @@ const { chromium } = require('playwright');
   const context = await browser.newContext({ ignoreHTTPSErrors: true });
   const origin = new URL(plan.url).origin;
   if (Array.isArray(plan.cookies) && plan.cookies.length > 0) {
-    await context.addCookies(plan.cookies.map(name => ({ name, value: 'psalm-online', url: origin })));
+    await context.addCookies(plan.cookies.map(cookie => ({ ...cookie, url: origin })));
   }
   const page = await context.newPage();
   page.on('dialog', dialog => dialog.dismiss().catch(() => {}));

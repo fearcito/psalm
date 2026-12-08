@@ -650,6 +650,45 @@ SH;
             ['TaintedSql', 'TaintedEval', 'TaintedHtml'],
             array_column($prioritized, 'issue_type'),
         );
+
+        $prioritized = VerificationPriority::prioritize([
+            [
+                'issue_type' => 'TaintedSql',
+                'file' => 'src/Controller.php',
+                'input' => ['endpoint_file' => 'src/Controller.php'],
+            ],
+            [
+                'issue_type' => 'TaintedSql',
+                'file' => 'tests/Fixture.php',
+                'input' => ['endpoint_file' => 'tests/Fixture.php'],
+            ],
+            [
+                'issue_type' => 'TaintedSql',
+                'file' => 'public/index.php',
+                'input' => ['endpoint_file' => 'public/index.php'],
+            ],
+            [
+                'issue_type' => 'TaintedSql',
+                'file' => 'admin.php',
+                'input' => ['endpoint_file' => 'admin.php'],
+            ],
+        ]);
+        self::assertSame(
+            ['public/index.php', 'admin.php', 'src/Controller.php', 'tests/Fixture.php'],
+            array_column($prioritized, 'file'),
+        );
+
+        $prioritized = VerificationPriority::prioritize([
+            ['issue_type' => 'TaintedSSRF', 'fingerprint' => 'ssrf-1'],
+            ['issue_type' => 'TaintedSSRF', 'fingerprint' => 'ssrf-2'],
+            ['issue_type' => 'TaintedSSRF', 'fingerprint' => 'ssrf-3'],
+            ['issue_type' => 'TaintedFile', 'fingerprint' => 'file-1'],
+            ['issue_type' => 'TaintedHtml', 'fingerprint' => 'html-1'],
+        ]);
+        self::assertSame(
+            ['ssrf-1', 'file-1', 'html-1', 'ssrf-2', 'ssrf-3'],
+            array_column($prioritized, 'fingerprint'),
+        );
     }
 
     public function testOnlineSelectsAPhpRuntimeCompatibleWithComposer(): void
@@ -2359,6 +2398,73 @@ PHP);
         self::assertStringNotContainsString('Could not locate the reported sink', $result['events']);
     }
 
+    public function testOnlineAuthenticatesThroughSameEndpointSessionGate(): void
+    {
+        $result = $this->runOnlineStackFixture('session-auth');
+        $finding = $result['finding'];
+        $verification = $finding['verification'] ?? null;
+        self::assertIsArray($verification);
+
+        self::assertSame('TaintedFile', $finding['issue_type'] ?? null);
+        self::assertTrue($verification['exploited'] ?? false);
+        self::assertTrue($verification['attack_sink_reached'] ?? false);
+        self::assertTrue($verification['benign_control_passed'] ?? false);
+        self::assertSame(
+            [
+                'method' => 'POST',
+                'path' => '/index.php',
+                'credential_field' => 'pass',
+                'cookie_names' => ['PHPSESSID'],
+                'source' => 'same-entrypoint-literal',
+            ],
+            $verification['authentication'] ?? null,
+        );
+        $proof = $verification['proof'] ?? null;
+        self::assertIsArray($proof);
+        $command = $proof['command'] ?? null;
+        self::assertIsString($command);
+        self::assertStringContainsString('PSALM_ONLINE_AUTH_VALUE', $command);
+        self::assertStringContainsString('--cookie-jar', $command);
+        self::assertStringNotContainsString('fixture-password', $command);
+    }
+
+    public function testOnlineBoundsDiscoveryForAnUnservedController(): void
+    {
+        $result = $this->runOnlineStackFixture('unserved-controller', ['--verify-timeout=3']);
+        $finding = $result['finding'];
+        $verification = $finding['verification'] ?? null;
+        self::assertIsArray($verification);
+        $routeProbe = $verification['route_probe'] ?? null;
+        self::assertIsArray($routeProbe);
+
+        self::assertFalse($verification['exploited'] ?? true);
+        self::assertSame('repository-path', $verification['route_resolution'] ?? null);
+        self::assertSame('stable-http-miss', $routeProbe['reason'] ?? null);
+        self::assertLessThanOrEqual(3_500, $routeProbe['elapsed_ms'] ?? PHP_INT_MAX);
+        self::assertGreaterThan(0, $routeProbe['attempts'] ?? 0);
+        self::assertStringContainsString('verify/route-not-served', $result['events']);
+    }
+
+    public function testOnlineStopsRepeatingAnUnhealthyRepositoryRuntime(): void
+    {
+        $result = $this->runOnlineStackFixture('unhealthy-runtime', ['--verify-timeout=3']);
+
+        self::assertSame(3, substr_count($result['events'], '"event":"finding.original_verification.finished"'));
+        self::assertSame(7, substr_count($result['events'], '"event":"finding.original_verification.skipped"'));
+        self::assertSame(1, substr_count($result['events'], '"event":"repository.verification.circuit_opened"'));
+        self::assertSame(8, substr_count($result['events'], 'verify/repository-runtime-circuit-open'));
+    }
+
+    public function testOnlineBoundsDynamicAttemptsPerRepository(): void
+    {
+        $result = $this->runOnlineStackFixture('verification-budget', ['--verify-timeout=3']);
+
+        self::assertSame(8, substr_count($result['events'], '"event":"finding.original_verification.finished"'));
+        self::assertSame(2, substr_count($result['events'], '"event":"finding.original_verification.skipped"'));
+        self::assertSame(1, substr_count($result['events'], '"event":"repository.verification.budget_exhausted"'));
+        self::assertSame(3, substr_count($result['events'], 'verify/repository-attempt-budget-exhausted'));
+    }
+
     /** @param list<array<array-key, mixed>> $findings */
     private static function onlineProofOutput(array $findings): string
     {
@@ -2373,8 +2479,11 @@ PHP);
         return $output;
     }
 
-    /** @return array{finding: array<array-key, mixed>, events: string} */
-    private function runOnlineStackFixture(string $name): array
+    /**
+     * @param list<string> $extraArguments
+     * @return array{finding: array<array-key, mixed>, events: string}
+     */
+    private function runOnlineStackFixture(string $name, array $extraArguments = []): array
     {
         $fixture = __DIR__ . '/../fixtures/PsalmOnlineStacks/' . $name;
         $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnlineStack-' . bin2hex(random_bytes(8));
@@ -2383,14 +2492,14 @@ PHP);
 
         try {
             $process = self::newProcess(
-                [
+                [...[
                     PHP_BINARY,
                     $this->psalm,
                     'online',
                     '--repo=' . $workspace,
                     '--out=' . $workspace . DIRECTORY_SEPARATOR . 'runs',
                     '--no-progress',
-                ],
+                ], ...$extraArguments],
                 dirname($this->psalm),
                 self::agentEnvVarsToUnset(),
             );
