@@ -38,13 +38,16 @@ use function http_build_query;
 use function implode;
 use function intdiv;
 use function is_array;
+use function is_dir;
 use function is_int;
+use function is_link;
 use function is_string;
 use function json_encode;
 use function ltrim;
 use function max;
 use function microtime;
 use function min;
+use function mkdir;
 use function preg_match;
 use function preg_match_all;
 use function preg_quote;
@@ -1943,13 +1946,17 @@ final class Verifier
         string $controlCanary,
         string $nonce,
     ): void {
-        self::unlinkIfExists($canary);
-        self::unlinkIfExists($controlCanary);
+        self::removeOraclePath($canary);
+        self::removeOraclePath($controlCanary);
         if ($family !== 'path-traversal') {
             return;
         }
 
         $operation = self::fileOperation($input);
+        if ($operation === 'read' && self::isDirectoryRead($input)) {
+            self::prepareDirectoryOracle($canary, self::pathReadMarker($nonce));
+            return;
+        }
         $contents = $operation === 'read' ? self::pathReadMarker($nonce) : $nonce;
         if (($operation === 'read' || $operation === 'delete')
             && file_put_contents($canary, $contents) === false
@@ -1969,6 +1976,32 @@ final class Verifier
         return hash('sha256', 'psalm-online-path-read:' . $nonce);
     }
 
+    /**
+     * @param array<string, mixed> $input
+     * @psalm-pure
+     */
+    private static function isDirectoryRead(array $input): bool
+    {
+        $api = is_string($input['sink_api'] ?? null) ? strtolower($input['sink_api']) : '';
+        return $api === 'scandir' || $api === 'opendir';
+    }
+
+    private static function prepareDirectoryOracle(string $directory, string $entry): void
+    {
+        if (!mkdir($directory, 0777) || file_put_contents($directory . DIRECTORY_SEPARATOR . $entry, '') === false) {
+            throw new RuntimeException('Could not create the filesystem directory oracle');
+        }
+    }
+
+    private static function removeOraclePath(string $path): void
+    {
+        if (is_dir($path) && !is_link($path)) {
+            RepositoryManager::remove($path);
+            return;
+        }
+        self::unlinkIfExists($path);
+    }
+
     /** @param array<string, mixed> $input */
     private function prepareControlOracle(
         string $family,
@@ -1978,15 +2011,19 @@ final class Verifier
         string $nonce,
     ): void {
         if ($family !== 'path-traversal') {
-            self::unlinkIfExists($canary);
-            self::unlinkIfExists($controlCanary);
+            self::removeOraclePath($canary);
+            self::removeOraclePath($controlCanary);
             return;
         }
 
-        self::unlinkIfExists($canary);
-        self::unlinkIfExists($controlCanary);
+        self::removeOraclePath($canary);
+        self::removeOraclePath($controlCanary);
         $operation = self::fileOperation($input);
         if ($operation === 'read') {
+            if (self::isDirectoryRead($input)) {
+                self::prepareDirectoryOracle($controlCanary, 'psalm-online-benign');
+                return;
+            }
             if (file_put_contents($controlCanary, 'psalm-online-benign') === false) {
                 throw new RuntimeException('Could not create the filesystem read control');
             }

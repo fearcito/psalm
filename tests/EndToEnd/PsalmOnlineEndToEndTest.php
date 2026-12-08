@@ -2667,6 +2667,22 @@ PHP);
         self::assertTrue($verification['exploited'] ?? false);
     }
 
+    public function testOnlineProvesAnAttackerSelectedDirectoryListing(): void
+    {
+        $result = $this->runOnlineStackFixture('path-directory-read', ['--min-free-disk-gb=1']);
+        $finding = $result['finding'];
+        $verification = $finding['verification'] ?? null;
+        self::assertIsArray($verification);
+
+        self::assertSame('TaintedFile', $finding['issue_type'] ?? null);
+        self::assertSame('scandir', $finding['input']['sink_api'] ?? null);
+        self::assertTrue($verification['attack_sink_reached'] ?? false);
+        self::assertTrue($verification['causal_effect_observed'] ?? false);
+        self::assertFalse($verification['control_effect_observed'] ?? true);
+        self::assertTrue($verification['benign_control_passed'] ?? false);
+        self::assertTrue($verification['exploited'] ?? false);
+    }
+
     public function testOnlineBreaksOutOfAQuotedHtmlAttribute(): void
     {
         $result = $this->runOnlineStackFixture('xss-attribute-breakout');
