@@ -2667,6 +2667,22 @@ PHP);
         self::assertTrue($verification['exploited'] ?? false);
     }
 
+    public function testOnlineBreaksOutOfAQuotedHtmlAttribute(): void
+    {
+        $result = $this->runOnlineStackFixture('xss-attribute-breakout');
+        $finding = $result['finding'];
+        $verification = $finding['verification'] ?? null;
+        self::assertIsArray($verification);
+
+        self::assertSame('TaintedHtml', $finding['issue_type'] ?? null);
+        self::assertTrue($verification['attack_sink_reached'] ?? false);
+        self::assertTrue($verification['causal_effect_observed'] ?? false);
+        self::assertFalse($verification['control_effect_observed'] ?? true);
+        self::assertTrue($verification['benign_control_passed'] ?? false);
+        self::assertTrue($verification['exploited'] ?? false);
+        self::assertSame(2, $verification['attack_attempts'] ?? null);
+    }
+
     public function testOnlineBoundsDiscoveryForAnUnservedController(): void
     {
         $result = $this->runOnlineStackFixture('unserved-controller', ['--verify-timeout=3']);
