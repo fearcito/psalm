@@ -517,7 +517,7 @@ JS;
         $this->built(['docker', 'build', '--force-rm', '--tag', $image, '--file', $dockerfile, $context], $root);
         $cleanup = [
             ['docker', 'rm', '-f', $name],
-            ['docker', 'image', 'rm', '-f', '--no-prune', $image],
+            ['docker', 'image', 'rm', '-f', $image],
             ...$cleanup,
         ];
         $port = $this->imagePort($image, $dockerfile, $root);
@@ -584,7 +584,7 @@ JS;
         );
         $cleanup = [
             ['docker', 'rm', '-f', $name],
-            ['docker', 'image', 'rm', '-f', '--no-prune', $image],
+            ['docker', 'image', 'rm', '-f', $image],
             ...$cleanup,
         ];
         $this->checked(

@@ -1835,7 +1835,7 @@ PHP);
         $result = $this->runOnlineStackFixture('missing-port');
 
         self::assertStringContainsString(
-            '"command":["docker","image","rm","-f","--no-prune","psalm-online-project:',
+            '"command":["docker","image","rm","-f","psalm-online-project:',
             $result['events'],
         );
         self::assertStringContainsString(
@@ -1844,6 +1844,11 @@ PHP);
         );
         self::assertStringStartsWith('FROM psalm-online-php-runtime:', $result['dockerfile']);
         self::assertStringNotContainsString('apt-get', $result['dockerfile']);
+        self::assertStringContainsString(
+            '"command":["docker","image","rm","-f","psalm-online-php-project:',
+            $result['events'],
+        );
+        self::assertStringNotContainsString('"--no-prune"', $result['events']);
         $finding = $result['finding'];
         self::assertTrue($finding['verification']['exploited'] ?? false);
         self::assertTrue($finding['fix']['proven'] ?? false);
