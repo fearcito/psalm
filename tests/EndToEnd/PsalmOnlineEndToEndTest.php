@@ -26,6 +26,7 @@ use Psalm\Internal\Online\SatoriSynchronizer;
 use Psalm\Internal\Online\Scanner;
 use Psalm\Internal\Online\SonnetPlanner;
 use Psalm\Internal\Online\StackLauncher;
+use Psalm\Internal\Online\VerificationPriority;
 use RuntimeException;
 use Symfony\Component\Filesystem\Filesystem;
 
@@ -57,6 +58,7 @@ use function hash_file;
 use function implode;
 use function is_array;
 use function is_file;
+use function is_int;
 use function is_string;
 use function json_decode;
 use function json_encode;
@@ -293,6 +295,8 @@ SH;
             ['event' => 'discovery.finished', 'target_count' => 100],
             ['event' => 'repository.admitted', 'repository' => 'acme/app', 'lane' => 'deterministic'],
             ['event' => 'repository.scan.finished', 'repository' => 'acme/app', 'finding_count' => 2],
+            ['event' => 'repository.admitted', 'repository' => 'acme/empty', 'lane' => 'deterministic'],
+            ['event' => 'repository.scan.finished', 'repository' => 'acme/empty', 'finding_count' => 0],
             [
                 'event' => 'diagnostic.recorded',
                 'reason_code' => 'verify/failed',
@@ -334,6 +338,7 @@ SH;
             self::assertStringContainsString('CPU 78%', $result->stdout);
             self::assertStringContainsString('RAM 23%', $result->stdout);
             self::assertStringContainsString('Disk 420G free', $result->stdout);
+            self::assertStringContainsString('2 / 100', $result->stdout);
             self::assertMatchesRegularExpression('/▶ Static analysis.*6 workers/', $result->stdout);
             self::assertMatchesRegularExpression('/Static findings\s+2/', $result->stdout);
             self::assertMatchesRegularExpression('/Runtime exploits\s+1/', $result->stdout);
@@ -619,6 +624,26 @@ SH;
         }
     }
 
+    public function testOnlinePrioritizesHighImpactVerificationFamilies(): void
+    {
+        $score = static fn(string $type): int => VerificationPriority::score([['issue_type' => $type]]);
+
+        self::assertGreaterThan($score('TaintedHtml'), $score('TaintedFile'));
+        self::assertGreaterThan($score('TaintedFile'), $score('TaintedSql'));
+        self::assertGreaterThan($score('TaintedSql'), $score('TaintedUnserialize'));
+        self::assertGreaterThan($score('TaintedUnserialize'), $score('TaintedEval'));
+
+        $prioritized = VerificationPriority::prioritize([
+            ['issue_type' => 'TaintedHtml'],
+            ['issue_type' => 'TaintedEval'],
+            ['issue_type' => 'TaintedSql', 'evolution' => ['score' => 1]],
+        ]);
+        self::assertSame(
+            ['TaintedSql', 'TaintedEval', 'TaintedHtml'],
+            array_column($prioritized, 'issue_type'),
+        );
+    }
+
     public function testOnlineSelectsAPhpRuntimeCompatibleWithComposer(): void
     {
         $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnlinePhpVersion-' . bin2hex(random_bytes(8));
@@ -781,6 +806,81 @@ PHP);
             if ($process?->isRunning()) {
                 $process->stop(5, SIGTERM);
             }
+            $filesystem->remove($workspace);
+        }
+    }
+
+    public function testOnlineReleasesScannedCheckoutsBeforeQueuedVerification(): void
+    {
+        $fixture = __DIR__ . '/../fixtures/PsalmOnlineStacks/traced-html-composer-failure';
+        $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnlinePipeline-' . bin2hex(random_bytes(8));
+        $output = $workspace . '/output';
+        $filesystem = new Filesystem();
+        $repositories = [];
+        for ($index = 0; $index < 3; $index++) {
+            $repository = $workspace . '/repository-' . $index;
+            $filesystem->mirror($fixture, $repository);
+            $repositories[] = $repository;
+        }
+
+        try {
+            $command = [
+                PHP_BINARY,
+                $this->psalm,
+                'online',
+                '--out=' . $output,
+                '--no-fix',
+                '--no-progress',
+                '--static-parallel=1',
+                '--parallel-deterministic=1',
+                '--parallel-sonnet=0',
+                '--parallel-docker=1',
+                '--max-checkouts=2',
+            ];
+            foreach ($repositories as $repository) {
+                $command[] = '--repo=' . $repository;
+            }
+            $process = self::newProcess($command, dirname($this->psalm), self::agentEnvVarsToUnset());
+            $process->setTimeout(600);
+            $process->mustRun();
+
+            $runs = glob($output . '/runs/*');
+            self::assertIsArray($runs);
+            self::assertCount(1, $runs);
+            $events = file($runs[0] . '/events.ndjson', FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+            self::assertIsArray($events);
+            /** @var array<string, array<string, int>> $sequences */
+            $sequences = [];
+            foreach ($events as $line) {
+                /** @var mixed $event */
+                $event = json_decode($line, true, 64, JSON_THROW_ON_ERROR);
+                if (!is_array($event)
+                    || !is_string($event['event'] ?? null)
+                    || !is_string($event['repository'] ?? null)
+                    || !is_int($event['sequence'] ?? null)
+                ) {
+                    continue;
+                }
+                $sequences[$event['event']][$event['repository']] ??= $event['sequence'];
+            }
+            self::assertLessThan(
+                $sequences['repository.verification.finished'][$repositories[0]],
+                $sequences['repository.scan.finished'][$repositories[2]],
+            );
+            foreach ($repositories as $repository) {
+                self::assertLessThan(
+                    $sequences['repository.verification.started'][$repository],
+                    $sequences['repository.checkout_removed'][$repository],
+                );
+                self::assertArrayHasKey($repository, $sequences['repository.rematerialize.finished']);
+            }
+            $candidates = glob($runs[0] . '/artifacts/candidates/*.json');
+            self::assertIsArray($candidates);
+            self::assertCount(3, $candidates);
+            $retained = glob($runs[0] . '/checkouts/*');
+            self::assertIsArray($retained);
+            self::assertSame([], $retained);
+        } finally {
             $filesystem->remove($workspace);
         }
     }
@@ -994,6 +1094,64 @@ SH;
 
             self::assertDirectoryExists($checkout);
             self::assertSame('2', file_get_contents($attempts));
+        } finally {
+            $filesystem->remove($workspace);
+        }
+    }
+
+    public function testOnlineRematerializesTheExactScannedRevision(): void
+    {
+        $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnlineRevision-' . bin2hex(random_bytes(8));
+        $filesystem = new Filesystem();
+        $filesystem->mkdir($workspace . '/checkouts');
+        $git = $workspace . '/git';
+        $log = $workspace . '/git.log';
+        $newRevision = str_repeat('b', 40);
+        $scannedRevision = str_repeat('a', 40);
+        $script = <<<'PHP'
+#!/usr/bin/env php
+<?php
+file_put_contents('__LOG__', implode(' ', array_slice($argv, 1)) . "\n", FILE_APPEND);
+$command = $argv[1] ?? '';
+if ($command === 'clone') {
+    $destination = $argv[count($argv) - 1];
+    mkdir($destination . '/.git', 0700, true);
+    file_put_contents($destination . '/.revision', '__NEW_REVISION__');
+    exit(0);
+}
+if ($command === 'rev-parse') {
+    echo file_get_contents(getcwd() . '/.revision');
+    exit(0);
+}
+if ($command === 'fetch') {
+    exit(0);
+}
+if ($command === 'checkout') {
+    file_put_contents(getcwd() . '/.revision', $argv[3]);
+    exit(0);
+}
+exit(2);
+PHP;
+        file_put_contents($git, str_replace(
+            ['__LOG__', '__NEW_REVISION__'],
+            [$log, $newRevision],
+            $script,
+        ));
+        chmod($git, 0700);
+
+        try {
+            $manager = new RepositoryManager(new ProcessRunner(), $git);
+            $checkout = $manager->materializeRevision(
+                'acme/repository',
+                $workspace . '/checkouts',
+                $workspace . '/output',
+                $scannedRevision,
+            );
+
+            self::assertSame($scannedRevision, $manager->revision($checkout));
+            $commands = (string) file_get_contents($log);
+            self::assertStringContainsString('fetch --depth 1 origin ' . $scannedRevision, $commands);
+            self::assertStringContainsString('checkout --detach ' . $scannedRevision, $commands);
         } finally {
             $filesystem->remove($workspace);
         }

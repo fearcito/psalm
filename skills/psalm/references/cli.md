@@ -20,16 +20,17 @@ attribute and URL-scheme findings still require their context-specific operators
 
 Use repeated `--repo`, `--repos-file`, or GitHub discovery with `--since=72h --limit=20`. `--out` selects the
 durable private artifact root; `--no-fix` only verifies; `--no-progress` keeps stderr empty. Stdout and `report.json`
-use the redacted `psalm-online/v1` schema. Private raw evidence stays in `run.json`; phase events, atomic checkpoints,
-bounded process logs, byte counts, hashes and exception stacks stay beside it. `--satori-sync` idempotently publishes
+use the redacted `psalm-online/v1` schema. Static candidates are durably queued before Psalm removes their checkout;
+verification rematerializes the exact scanned revision when a lane is ready. Private raw evidence stays in `run.json`;
+phase events, atomic checkpoints, bounded process logs, byte counts, hashes and exception stacks stay beside it. `--satori-sync` idempotently publishes
 only locally reproduced findings whose fix also passed the full proof sandwich. The supplied repository is not
 modified.
 
 Use `--discovery-slices=N` when a long window can exceed GitHub Search's 1,000-result cap. Psalm gives each equal
 time range its own query quota; `--limit` must be at least `N`. The output root also keeps only runtime-proven
 exploit/fix recipes, which rank matching findings in later runs without changing deterministic verdicts.
-Use `bin/psalm-online-dashboard --watch RUN_DIRECTORY` for the live pipeline, lane-capacity, outcome, bottleneck and
-activity view. It observes `events.ndjson`; closing the view leaves the run alive.
+Use `bin/psalm-online-dashboard --watch RUN_DIRECTORY` for separate static-scan and dynamic-verification rates,
+lane capacity, outcomes, bottlenecks and activity. It observes `events.ndjson`; closing the view leaves the run alive.
 
 Use `--static-only` to emit the same schema without executing repository code. Remote and discovered repositories
 never run their Compose model against the Docker daemon; only an explicitly selected local path can use its Compose
@@ -42,7 +43,8 @@ reserve. Completed checkouts and generated PHP workspace volumes are removed; th
 revision, traces, proofs, process logs, and diagnostics needed to reproduce them. The JSON lists targets that were
 discovered but not admitted. The production defaults are
 `--static-parallel=2`, `--parallel-deterministic=10`, `--parallel-sonnet=2`, `--parallel-docker=12`, and
-`--max-checkouts=24`. Sonnet only ranks findings and proposes bounded GET/POST request shapes; deterministic payloads,
+`--max-checkouts=24`. The checkout ceiling covers concurrent scans and rematerialized verification work; a verification
+backlog does not stop new static scans. High-impact families are verified first. Sonnet only ranks findings and proposes bounded GET/POST request shapes; deterministic payloads,
 sink instrumentation, oracles, and controls decide every result. Set `--parallel-sonnet=0` to disable that lane.
 Only public discovery uses Sonnet by default. `--sonnet-explicit-targets` opts explicitly supplied source into it.
 

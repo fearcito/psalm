@@ -56,6 +56,7 @@ final class RunRecorder
     private int $processSequence = 0;
     private int $diagnosticSequence = 0;
     private bool $finished = false;
+    private ?int $interruptedSignal = null;
     private string $reservedMemory;
 
     /** @var array<string, mixed>|null */
@@ -148,6 +149,19 @@ final class RunRecorder
         $this->finish($document);
     }
 
+    public function interrupt(int $signal): void
+    {
+        if ($this->finished) {
+            return;
+        }
+        $checkpoint = $this->latestCheckpoint ?? ['schema' => 'psalm-online/v1'];
+        $checkpoint['status'] = 'interrupted';
+        $checkpoint['outcome_reason_code'] = 'run/signal';
+        $checkpoint['signal'] = $signal;
+        $this->checkpoint($checkpoint);
+        $this->finished = true;
+    }
+
     /**
      * @param non-empty-list<string> $command
      * @param list<string> $environmentKeys
@@ -235,6 +249,13 @@ final class RunRecorder
             if ($this->finished) {
                 return;
             }
+            if ($this->interruptedSignal !== null) {
+                try {
+                    $this->interrupt($this->interruptedSignal);
+                } catch (Throwable) {
+                }
+                return;
+            }
             $error = error_get_last();
             $context = ['outcome' => 'failed', 'reason_code' => 'run/abnormal-shutdown'];
             if (is_array($error)) {
@@ -261,16 +282,12 @@ final class RunRecorder
         pcntl_async_signals(true);
         foreach ([SIGINT, SIGTERM] as $signal) {
             pcntl_signal($signal, function (int $received) use ($onInterrupted): never {
+                $this->interruptedSignal = $received;
                 $this->event('run.interrupted', [
                     'outcome' => 'interrupted',
                     'reason_code' => 'run/signal',
                     'signal' => $received,
                 ]);
-                $checkpoint = $this->latestCheckpoint ?? ['schema' => 'psalm-online/v1'];
-                $checkpoint['status'] = 'interrupted';
-                $checkpoint['outcome_reason_code'] = 'run/signal';
-                $this->checkpoint($checkpoint);
-                $this->finished = true;
                 $onInterrupted($received);
                 throw new RunInterrupted($received);
             });

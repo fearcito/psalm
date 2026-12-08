@@ -149,6 +149,46 @@ final class RepositoryManager
         return $destination;
     }
 
+    public function materializeRevision(
+        string $target,
+        string $checkouts,
+        string $outputRoot,
+        ?string $expectedRevision,
+    ): string {
+        $checkout = $this->materialize($target, $checkouts, $outputRoot);
+        if ($expectedRevision === null || self::isLocalTarget($target)) {
+            return $checkout;
+        }
+        $revision = $this->revision($checkout);
+        if ($revision === $expectedRevision) {
+            return $checkout;
+        }
+        if (preg_match('/^[0-9a-f]{40}$/', $expectedRevision) !== 1) {
+            throw new RuntimeException('The scanned repository revision is invalid');
+        }
+        $fetch = $this->processRunner->run(
+            [$this->git, 'fetch', '--depth', '1', 'origin', $expectedRevision],
+            $checkout,
+            120,
+            ['GIT_TERMINAL_PROMPT' => '0'],
+        );
+        if ($fetch->exitCode !== 0) {
+            throw new RuntimeException(
+                'Could not restore scanned revision ' . $expectedRevision . ': ' . trim($fetch->stderr),
+            );
+        }
+        $switch = $this->processRunner->run(
+            [$this->git, 'checkout', '--detach', $expectedRevision],
+            $checkout,
+            30,
+            ['GIT_TERMINAL_PROMPT' => '0'],
+        );
+        if ($switch->exitCode !== 0 || $this->revision($checkout) !== $expectedRevision) {
+            throw new RuntimeException('Could not check out scanned revision ' . $expectedRevision);
+        }
+        return $checkout;
+    }
+
     /** @psalm-pure */
     public static function checkoutPath(string $target, string $checkouts): string
     {

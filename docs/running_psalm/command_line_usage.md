@@ -69,15 +69,16 @@ With no `--repo` or `--repos-file`, discovery selects recently updated public PH
 GitHub CLI. `--discovery-slices` partitions a large window into equal time ranges, so each range gets its own
 GitHub Search quota instead of silently losing everything after the API's first 1,000 results. The limit must be
 at least the number of slices. The final stdout document and `report.json` use the redacted `psalm-online/v1` JSON schema, while
-progress goes to stderr. A private checkout exists only while its repository is active. The run directory retains
-the repository and revision, proof artifacts, patches, bounded process logs, full `run.json`, append-only
+progress goes to stderr. Psalm removes the static checkout after recording candidates, then materializes the exact
+scanned revision only when a verification lane is ready. The run directory retains the durable candidate queue,
+repository and revision, proof artifacts, patches, bounded process logs, full `run.json`, append-only
 `events.ndjson`, and the atomically replaced `run.partial.json`.
 `--static-only` emits the same schema without executing repository code, for disposable scanners that do not have
 an isolated Docker daemon.
 
 `psalm-online-dashboard --watch` renders the structured events of a running or completed pass as a live terminal
-dashboard. It shows discovery and repository progress, CPU, RAM, free disk, lane and Docker capacity, verified exploits, proven fixes,
-failure and timeout counts, yields, the current bottleneck, and recent activity. Closing the dashboard does not stop
+dashboard. It shows separate static-scan and dynamic-verification rates, CPU, RAM, free disk, lane and Docker
+capacity, verified exploits, proven fixes, failure and timeout counts, yields, the current bottleneck, and recent activity. Closing the dashboard does not stop
 the research process.
 
 For a local repository selected by path, Psalm can run the application with its Compose file or Dockerfile. Remote
@@ -101,11 +102,14 @@ nonce-bound callback from an isolated browser. Deterministic fixes include HTML 
 private Satori issues only for findings that have both a reproduced exploit and a proven fix. Synchronization is
 idempotent for a repository, revision, evidence fingerprint, and patch. Use `psalm online --help` for all options.
 
-Online runs up to two one-thread static scans concurrently by default, then assigns repositories stably to ten
-deterministic verification lanes and two Sonnet-assisted lanes under a shared twelve-session Docker ceiling. Sonnet
+Online runs up to two one-thread static scans concurrently by default. Static scanning continues independently of
+the slower verification backlog: each scan persists its candidates and releases its checkout. A priority queue sends
+code execution, unsafe deserialization, injection, filesystem/SSRF and XSS candidates to ten deterministic lanes and
+two Sonnet-assisted lanes under a shared twelve-session Docker ceiling. Sonnet
 can only rank findings and propose a bounded GET/POST request shape; Psalm still generates every payload and accepts
 only its own sink marker, effect oracle, and negative control. `--static-parallel`, `--parallel-deterministic`,
-`--parallel-sonnet`, `--parallel-docker`, and `--max-checkouts` set the ceilings. Set `--parallel-sonnet=0` to disable
+`--parallel-sonnet`, `--parallel-docker`, and `--max-checkouts` set the ceilings across scanning and rematerialized
+verification checkouts. Set `--parallel-sonnet=0` to disable
 model-assisted ranking. Sonnet is enabled by default only for public discovery; explicitly supplied repositories stay
 deterministic unless `--sonnet-explicit-targets` opts in to sending their bounded source excerpts to the model.
 Runtime-proven exploit and fix recipes persist under the output root and rank matching findings in later runs. Failed

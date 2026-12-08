@@ -143,6 +143,14 @@ final class PsalmOnlineDashboard
             }
             return;
         }
+        if ($name === 'repository.verification.started' && $repository !== null) {
+            $this->phase = 'Dynamic verification';
+            $lane = is_string($event['lane'] ?? null)
+                ? $event['lane']
+                : ($this->active[$repository]['lane'] ?? 'deterministic');
+            $this->setPhase($repository, $lane . '-active');
+            return;
+        }
         if (($name === 'finding.started' || $name === 'finding.original_verification.started')
             && $repository !== null
         ) {
@@ -171,6 +179,7 @@ final class PsalmOnlineDashboard
         }
         if ($name === 'run.progress_summary') {
             $this->completed = self::integer($event, 'repositories_completed', $this->completed);
+            $this->scanned = max($this->scanned, self::integer($event, 'repositories_scanned', $this->scanned));
             $this->total = self::integer($event, 'repositories_total', $this->total);
             $this->findings = self::integer($event, 'findings', $this->findings);
             $this->exploits = self::integer($event, 'exploits', $this->exploits);
@@ -314,7 +323,9 @@ final class PsalmOnlineDashboard
             $this->lastElapsedMs / 1_000,
             $this->started > 0 ? time() - $this->started : 0,
         );
-        $rate = $elapsed > 0.0 ? (float) $this->completed * 3_600.0 / $elapsed : 0.0;
+        $staticRate = $elapsed > 0.0 ? (float) $this->scanned * 3_600.0 / $elapsed : 0.0;
+        $verified = $this->deterministicDone + $this->sonnetDone;
+        $verificationRate = $elapsed > 0.0 ? (float) $verified * 3_600.0 / $elapsed : 0.0;
         $issueRate = $elapsed >= 300.0 ? (float) $this->exploits * 3_600.0 / $elapsed : null;
         $visiblePhase = $stats['verify_running'] > 0
             ? 'Dynamic verification'
@@ -328,7 +339,7 @@ final class PsalmOnlineDashboard
                 . '  ·  run ' . ($this->runId !== '' ? $this->runId : 'initializing'),
         ], $width, 3);
 
-        $progressPanel = $this->progressPanel($width, $rate);
+        $progressPanel = $this->progressPanel($width, $staticRate);
         $pipeline = $this->pipelinePanel($width, $stats, $issueRateLabel);
 
         $improvement = self::panel(' Where to improve ', [
@@ -337,11 +348,12 @@ final class PsalmOnlineDashboard
                 'Static: %s scanned · %s candidates · %.1f repositories/hour.',
                 number_format($this->scanned),
                 number_format($this->staticFindings),
-                $rate,
+                $staticRate,
             ),
             'Dynamic: ' . number_format($this->exploits) . ' exploits from '
                 . number_format($this->findings) . ' findings · deterministic '
-                . $stats['deterministic_active'] . ' active · AI ' . $stats['sonnet_active'] . ' active.',
+                . $stats['deterministic_active'] . ' active · AI ' . $stats['sonnet_active']
+                . ' active · ' . number_format($verificationRate, 1) . ' repositories/hour verified.',
             'Debug: timings, reason codes, process logs and stacktraces are durable in the run directory.',
         ], $width, 6);
 
@@ -419,11 +431,11 @@ final class PsalmOnlineDashboard
         } else {
             $label = sprintf(
                 '%s / %s · %.1f repos/h',
-                number_format($this->completed),
+                number_format($this->scanned),
                 number_format($this->total),
                 $rate,
             );
-            $ratio = $this->total > 0 ? min(1.0, (float) $this->completed / (float) $this->total) : 0.0;
+            $ratio = $this->total > 0 ? min(1.0, (float) $this->scanned / (float) $this->total) : 0.0;
             $title = ' Static pass ';
         }
         $gaugeWidth = max(20, $width - mb_strwidth($label) - 8);
