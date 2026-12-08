@@ -1781,6 +1781,7 @@ final class Online
                 'repository' => $repository,
                 'finding' => $fingerprint,
                 'outcome' => $originalProof['exploited'] === true ? 'exploited' : 'not-reproduced',
+                'sink_reached' => $originalProof['attack_sink_reached'],
                 'duration_ms' => self::elapsedMilliseconds($verificationStarted),
             ]);
             $originalProof['strategy'] = 'deterministic';

@@ -50,6 +50,12 @@ final class PsalmOnlineDashboard
     /** @var array<string, true> */
     private array $exploitedFindings = [];
 
+    /** @var array<string, true> */
+    private array $verifiedFindings = [];
+
+    /** @var array<string, true> */
+    private array $sinkReachedFindings = [];
+
     /** @param array<array-key, mixed> $event */
     public function apply(array $event): void
     {
@@ -167,6 +173,12 @@ final class PsalmOnlineDashboard
             || $name === 'finding.sonnet_verification.finished'
         ) {
             $fingerprint = is_string($event['finding'] ?? null) ? $event['finding'] : null;
+            if ($fingerprint !== null) {
+                $this->verifiedFindings[$fingerprint] = true;
+                if (($event['sink_reached'] ?? false) === true) {
+                    $this->sinkReachedFindings[$fingerprint] = true;
+                }
+            }
             if (($event['outcome'] ?? null) === 'exploited'
                 && $fingerprint !== null
                 && !isset($this->exploitedFindings[$fingerprint])
@@ -351,7 +363,8 @@ final class PsalmOnlineDashboard
                 $staticRate,
             ),
             'Dynamic: ' . number_format($this->exploits) . ' exploits from '
-                . number_format($this->findings) . ' findings · deterministic '
+                . number_format(count($this->verifiedFindings)) . ' tested · '
+                . number_format(count($this->sinkReachedFindings)) . ' reached sink · deterministic '
                 . $stats['deterministic_active'] . ' active · AI ' . $stats['sonnet_active']
                 . ' active · ' . number_format($verificationRate, 1) . ' repositories/hour verified.',
             'Debug: timings, reason codes, process logs and stacktraces are durable in the run directory.',

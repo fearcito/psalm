@@ -298,6 +298,13 @@ SH;
             ['event' => 'repository.admitted', 'repository' => 'acme/empty', 'lane' => 'deterministic'],
             ['event' => 'repository.scan.finished', 'repository' => 'acme/empty', 'finding_count' => 0],
             [
+                'event' => 'finding.original_verification.finished',
+                'repository' => 'acme/app',
+                'finding' => 'finding-1',
+                'outcome' => 'exploited',
+                'sink_reached' => true,
+            ],
+            [
                 'event' => 'diagnostic.recorded',
                 'reason_code' => 'verify/failed',
             ],
@@ -346,6 +353,7 @@ SH;
             self::assertMatchesRegularExpression('/Operational v\/r\/t\s+2/', $result->stdout);
             self::assertStringContainsString('1 / 1 / 0', $result->stdout);
             self::assertStringContainsString('Where to improve', $result->stdout);
+            self::assertStringContainsString('1 tested · 1 reached sink', $result->stdout);
         } finally {
             $filesystem->remove($workspace);
         }
