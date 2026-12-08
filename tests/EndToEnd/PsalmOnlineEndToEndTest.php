@@ -2705,9 +2705,11 @@ PHP);
         $result = $this->runOnlineStackFixture('unhealthy-runtime', ['--verify-timeout=3']);
 
         self::assertSame(3, substr_count($result['events'], '"event":"finding.original_verification.finished"'));
-        self::assertSame(7, substr_count($result['events'], '"event":"finding.original_verification.skipped"'));
+        self::assertSame(0, substr_count($result['events'], '"event":"finding.original_verification.skipped"'));
         self::assertSame(1, substr_count($result['events'], '"event":"repository.verification.circuit_opened"'));
-        self::assertSame(8, substr_count($result['events'], 'verify/repository-runtime-circuit-open'));
+        self::assertSame(1, substr_count($result['events'], '"event":"repository.verification.deferred"'));
+        self::assertSame(1, substr_count($result['events'], '"remaining_candidates":7'));
+        self::assertSame(2, substr_count($result['events'], 'verify/repository-runtime-circuit-open'));
     }
 
     public function testOnlineBoundsDynamicAttemptsPerRepository(): void
@@ -2715,9 +2717,11 @@ PHP);
         $result = $this->runOnlineStackFixture('verification-budget', ['--verify-timeout=3']);
 
         self::assertSame(8, substr_count($result['events'], '"event":"finding.original_verification.finished"'));
-        self::assertSame(2, substr_count($result['events'], '"event":"finding.original_verification.skipped"'));
+        self::assertSame(0, substr_count($result['events'], '"event":"finding.original_verification.skipped"'));
         self::assertSame(1, substr_count($result['events'], '"event":"repository.verification.budget_exhausted"'));
-        self::assertSame(3, substr_count($result['events'], 'verify/repository-attempt-budget-exhausted'));
+        self::assertSame(1, substr_count($result['events'], '"event":"repository.verification.deferred"'));
+        self::assertSame(1, substr_count($result['events'], '"remaining_candidates":2'));
+        self::assertSame(2, substr_count($result['events'], 'verify/repository-attempt-budget-exhausted'));
     }
 
     /** @param list<array<array-key, mixed>> $findings */

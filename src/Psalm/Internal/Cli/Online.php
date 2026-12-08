@@ -1728,13 +1728,23 @@ final class Online
                         'limit' => $attemptLimit,
                     ]);
                 }
-                if (($verificationSkipReasonCode !== null || $repositoryStackFailureDiagnostic !== null)
-                    && $dockerLock !== null
-                ) {
-                    $dockerLock->release();
+                if ($verificationSkipReasonCode !== null || $repositoryStackFailureDiagnostic !== null) {
+                    $dockerLock?->release();
                     $dockerLock = null;
                     $laneLock?->release();
                     $laneLock = null;
+                    $deferredReasonCode = $repositoryStackFailureDiagnostic !== null
+                        ? 'verify/cached-repository-stack-failure'
+                        : $verificationSkipReasonCode;
+                    $recorder->event('repository.verification.deferred', [
+                        'repository' => $target,
+                        'reason_code' => $deferredReasonCode,
+                        'processed_candidates' => count($findings),
+                        'remaining_candidates' => count($scannedFindings) - count($findings),
+                        'candidate_artifact' => $repositoryRun['candidate_artifact'] ?? null,
+                        'diagnostic_id' => $repositoryStackFailureDiagnostic,
+                    ]);
+                    break;
                 }
                 $recorder->event('finding.started', [
                     'repository' => $target,
