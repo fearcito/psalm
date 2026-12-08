@@ -56,6 +56,9 @@ final class PsalmOnlineDashboard
     /** @var array<string, true> */
     private array $sinkReachedFindings = [];
 
+    /** @var array<string, int> */
+    private array $verificationReasons = [];
+
     /** @param array<array-key, mixed> $event */
     public function apply(array $event): void
     {
@@ -172,6 +175,10 @@ final class PsalmOnlineDashboard
         if ($name === 'finding.original_verification.finished'
             || $name === 'finding.sonnet_verification.finished'
         ) {
+            $reasonCode = is_string($event['reason_code'] ?? null) ? $event['reason_code'] : null;
+            if ($reasonCode !== null) {
+                $this->verificationReasons[$reasonCode] = ($this->verificationReasons[$reasonCode] ?? 0) + 1;
+            }
             $fingerprint = is_string($event['finding'] ?? null) ? $event['finding'] : null;
             if ($fingerprint !== null) {
                 $this->verifiedFindings[$fingerprint] = true;
@@ -367,7 +374,8 @@ final class PsalmOnlineDashboard
                 . number_format(count($this->sinkReachedFindings)) . ' reached sink · deterministic '
                 . $stats['deterministic_active'] . ' active · AI ' . $stats['sonnet_active']
                 . ' active · ' . number_format($verificationRate, 1) . ' repositories/hour verified.',
-            'Debug: timings, reason codes, process logs and stacktraces are durable in the run directory.',
+            'Reasons: ' . $this->verificationReasonSummary()
+                . ' · timings, process logs and stacktraces are durable in the run directory.',
         ], $width, 6);
 
         $activityHeight = max(6, $height - 21);
@@ -530,6 +538,30 @@ final class PsalmOnlineDashboard
             return 'Bottleneck: operational failures are reducing yield; inspect the newest diagnostic reason codes.';
         }
         return 'Bottleneck: collecting enough completed repositories to identify the limiting stage.';
+    }
+
+    /** @psalm-capabilities read-props */
+    private function verificationReasonSummary(): string
+    {
+        if ($this->verificationReasons === []) {
+            return 'waiting for completed attempts';
+        }
+        $reasons = $this->verificationReasons;
+        arsort($reasons);
+        $labels = [];
+        foreach (array_slice($reasons, 0, 3, true) as $reason => $count) {
+            $labels[] = match ($reason) {
+                'verify/exploited' => 'exploited',
+                'verify/sink-reached-no-causal-effect' => 'sink/no effect',
+                'verify/route-not-served' => 'route missed',
+                'verify/route-probe-deadline' => 'route timeout',
+                'verify/http-4xx' => 'HTTP 4xx',
+                'verify/http-5xx' => 'HTTP 5xx',
+                'verify/sink-not-reached' => 'sink missed',
+                default => $reason,
+            } . ' ' . number_format($count);
+        }
+        return implode(' · ', $labels);
     }
 
     /**

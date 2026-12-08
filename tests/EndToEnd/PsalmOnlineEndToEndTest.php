@@ -302,6 +302,7 @@ SH;
                 'repository' => 'acme/app',
                 'finding' => 'finding-1',
                 'outcome' => 'exploited',
+                'reason_code' => 'verify/exploited',
                 'sink_reached' => true,
             ],
             [
@@ -354,6 +355,7 @@ SH;
             self::assertStringContainsString('1 / 1 / 0', $result->stdout);
             self::assertStringContainsString('Where to improve', $result->stdout);
             self::assertStringContainsString('1 tested · 1 reached sink', $result->stdout);
+            self::assertStringContainsString('Reasons: exploited 1', $result->stdout);
         } finally {
             $filesystem->remove($workspace);
         }
