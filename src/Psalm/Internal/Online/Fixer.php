@@ -260,8 +260,8 @@ final class Fixer
         if (preg_match('/\b(?:echo|print)\b|<\?=/i', $line) !== 1) {
             return null;
         }
-        $escaped = "htmlspecialchars((string) " . $sinkExpression
-            . ", ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8')";
+        $escaped = "htmlspecialchars((string) (" . $sinkExpression
+            . "), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8')";
         $lines[$index] = str_replace($sinkExpression, $escaped, $line);
         return ['operator' => 'html-output-escape-v1', 'code' => implode('', $lines)];
     }

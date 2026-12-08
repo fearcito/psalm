@@ -497,11 +497,30 @@ SH;
         self::assertIsArray($candidate);
         self::assertSame('html-output-escape-v1', $candidate['operator']);
         self::assertStringContainsString(
-            "htmlspecialchars((string) \$_GET['html'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8')",
+            "htmlspecialchars((string) (\$_GET['html']), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8')",
             $candidate['code'],
         );
         $finding['issue_type'] = 'TaintedHtmlAttribute';
         self::assertNull((new Fixer())->fix($finding, "<?php echo '<img src=' . \$_GET['html'] . '>';\n"));
+    }
+
+    public function testOnlineHtmlFixerParenthesizesCoalescingExpression(): void
+    {
+        $expression = "\$_POST['name'] ?? ''";
+        $finding = [
+            'line' => 1,
+            'issue_type' => 'TaintedHtml',
+            'input' => ['expression' => "\$_POST['name']"],
+            'static' => ['selected_text' => '<?= ' . $expression . '?>'],
+        ];
+        $candidate = (new Fixer())->fix($finding, '<input value="<?= ' . $expression . '?>">' . "\n");
+
+        self::assertIsArray($candidate);
+        self::assertSame('html-output-escape-v1', $candidate['operator']);
+        self::assertStringContainsString(
+            "htmlspecialchars((string) (\$_POST['name'] ?? ''), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8')",
+            $candidate['code'],
+        );
     }
 
     public function testOnlineCachesRepositoryStackFailure(): void
