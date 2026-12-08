@@ -45,6 +45,7 @@ use function explode;
 use function file;
 use function file_get_contents;
 use function file_put_contents;
+use function fileperms;
 use function filesize;
 use function function_exists;
 use function glob;
@@ -74,6 +75,7 @@ use function usleep;
 use const DIRECTORY_SEPARATOR;
 use const FILE_IGNORE_NEW_LINES;
 use const FILE_SKIP_EMPTY_LINES;
+use const GLOB_ONLYDIR;
 use const JSON_THROW_ON_ERROR;
 use const PHP_BINARY;
 use const PHP_OS_FAMILY;
@@ -1441,6 +1443,19 @@ PHP);
             $runs = glob($output . DIRECTORY_SEPARATOR . 'runs' . DIRECTORY_SEPARATOR . '*');
             self::assertIsArray($runs);
             self::assertCount(1, $runs);
+            $proofDirectories = glob(
+                $runs[0] . DIRECTORY_SEPARATOR . 'artifacts'
+                    . DIRECTORY_SEPARATOR . '*' . DIRECTORY_SEPARATOR . '*'
+                    . DIRECTORY_SEPARATOR . 'original',
+                GLOB_ONLYDIR,
+            );
+            self::assertIsArray($proofDirectories);
+            self::assertNotSame([], $proofDirectories);
+            foreach ($proofDirectories as $proofDirectory) {
+                $permissions = fileperms($proofDirectory);
+                self::assertIsInt($permissions);
+                self::assertSame(0777, $permissions & 0777);
+            }
             /** @var mixed $private */
             $private = json_decode(
                 (string) file_get_contents($runs[0] . DIRECTORY_SEPARATOR . 'run.json'),

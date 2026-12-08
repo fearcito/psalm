@@ -144,6 +144,9 @@ final class Verifier
         /** @var array<string, mixed> $input */
 
         RepositoryManager::makeDirectory($proofDirectory);
+        if (!chmod($proofDirectory, 0777)) {
+            throw new RuntimeException('Could not make the verification evidence directory container-writable');
+        }
         $nonce = bin2hex(random_bytes(12));
         $canary = $proofDirectory . DIRECTORY_SEPARATOR . 'canary-' . $nonce;
         $controlCanary = $proofDirectory . DIRECTORY_SEPARATOR . 'control-' . $nonce;
