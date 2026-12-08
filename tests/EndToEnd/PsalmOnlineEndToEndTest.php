@@ -77,6 +77,7 @@ use function str_repeat;
 use function str_replace;
 use function str_starts_with;
 use function strlen;
+use function strrpos;
 use function substr_count;
 use function sys_get_temp_dir;
 use function trim;
@@ -2506,7 +2507,7 @@ PHP);
 
     public function testOnlineFallsBackWhenDeclaredDockerfileHasNoPort(): void
     {
-        $result = $this->runOnlineStackFixture('missing-port');
+        $result = $this->runOnlineStackFixture('missing-port', ['--min-free-disk-gb=1']);
 
         self::assertStringContainsString(
             '"command":["docker","build","--pull","--force-rm","--tag","psalm-online-project:',
@@ -2528,6 +2529,17 @@ PHP);
             '"command":["docker","volume","rm","-f","psalm-online-php-workspace-',
             $result['events'],
         );
+        $callbackRemovedAt = strrpos(
+            $result['events'],
+            '"command":["docker","rm","-f","psalm-online-callback-',
+        );
+        $volumeRemovedAt = strrpos(
+            $result['events'],
+            '"command":["docker","volume","rm","-f","psalm-online-php-workspace-',
+        );
+        self::assertIsInt($callbackRemovedAt);
+        self::assertIsInt($volumeRemovedAt);
+        self::assertLessThan($volumeRemovedAt, $callbackRemovedAt);
         self::assertStringNotContainsString(
             '"command":["docker","build","--force-rm","--tag","psalm-online-php-project:',
             $result['events'],

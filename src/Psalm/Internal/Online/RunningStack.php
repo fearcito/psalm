@@ -10,6 +10,7 @@ use Throwable;
 use function array_slice;
 use function ceil;
 use function hrtime;
+use function in_array;
 use function max;
 use function min;
 use function str_contains;
@@ -29,6 +30,7 @@ final class RunningStack
      * @param non-empty-list<non-empty-list<string>> $cleanup
      * @param array<string, scalar|null> $metadata
      * @param null|Closure(self): void $onStopped
+     * @psalm-capabilities read-props
      */
     public function __construct(
         private readonly ProcessRunner $processRunner,
@@ -40,7 +42,33 @@ final class RunningStack
         private readonly ?Closure $onStopped = null,
         private readonly int $cleanupTimeout = self::DEFAULT_CLEANUP_TIMEOUT,
     ) {
-        $this->pendingCleanup = $cleanup;
+        $containerCleanup = [];
+        $composeCleanup = [];
+        $artifactCleanup = [];
+        $networkCleanup = [];
+        foreach ($cleanup as $command) {
+            if (($command[0] ?? null) === 'docker' && ($command[1] ?? null) === 'rm') {
+                $containerCleanup[] = $command;
+            } elseif (($command[0] ?? null) === 'docker'
+                && ($command[1] ?? null) === 'compose'
+                && in_array('down', $command, true)
+            ) {
+                $composeCleanup[] = $command;
+            } elseif (($command[0] ?? null) === 'docker'
+                && ($command[1] ?? null) === 'network'
+                && ($command[2] ?? null) === 'rm'
+            ) {
+                $networkCleanup[] = $command;
+            } else {
+                $artifactCleanup[] = $command;
+            }
+        }
+        $this->pendingCleanup = [
+            ...$containerCleanup,
+            ...$composeCleanup,
+            ...$artifactCleanup,
+            ...$networkCleanup,
+        ];
     }
 
     public function stop(?int $deadline = null): void
