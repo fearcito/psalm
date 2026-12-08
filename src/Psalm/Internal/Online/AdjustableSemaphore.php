@@ -22,6 +22,7 @@ final class AdjustableSemaphore implements Semaphore
 
     private int $locks = 0;
     private ?int $interruptedSignal = null;
+    private bool $deadlineReached = false;
 
     /** @var SplQueue<Suspension> */
     private readonly SplQueue $waiting;
@@ -41,6 +42,9 @@ final class AdjustableSemaphore implements Semaphore
         if ($this->interruptedSignal !== null) {
             throw new RunInterrupted($this->interruptedSignal);
         }
+        if ($this->deadlineReached) {
+            throw new RunDeadlineReached('The psalm online run deadline was reached');
+        }
         if ($this->locks < $this->limit) {
             $this->locks++;
             return $this->createLock();
@@ -59,6 +63,16 @@ final class AdjustableSemaphore implements Semaphore
         $this->interruptedSignal = $signal;
         while (!$this->waiting->isEmpty()) {
             $this->waiting->dequeue()->throw(new RunInterrupted($signal));
+        }
+    }
+
+    public function stopForDeadline(): void
+    {
+        $this->deadlineReached = true;
+        while (!$this->waiting->isEmpty()) {
+            $this->waiting->dequeue()->throw(
+                new RunDeadlineReached('The psalm online run deadline was reached'),
+            );
         }
     }
 
@@ -84,7 +98,7 @@ final class AdjustableSemaphore implements Semaphore
 
     private function resumeWaiting(): void
     {
-        if ($this->interruptedSignal !== null) {
+        if ($this->interruptedSignal !== null || $this->deadlineReached) {
             return;
         }
         while ($this->locks < $this->limit && !$this->waiting->isEmpty()) {

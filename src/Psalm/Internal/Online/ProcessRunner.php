@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Psalm\Internal\Online;
 
 use Amp\ByteStream\ReadableStream;
+use Amp\Cancellation;
 use Amp\CancelledException;
 use Amp\CompositeCancellation;
 use Amp\DeferredCancellation;
@@ -38,6 +39,7 @@ final class ProcessRunner
     /** @var array<int, ManagedProcess> */
     private array $active = [];
     private ?int $interruptedSignal = null;
+    private bool $deadlineReached = false;
     private readonly DeferredCancellation $interruptCancellation;
 
     public function __construct(
@@ -59,8 +61,13 @@ final class ProcessRunner
         bool $ignoreRunDeadline = false,
         ?string $input = null,
     ): ProcessResult {
-        if ($this->interruptedSignal !== null && !$ignoreRunDeadline) {
-            throw new RunInterrupted($this->interruptedSignal);
+        if (!$ignoreRunDeadline) {
+            if ($this->interruptedSignal !== null) {
+                throw new RunInterrupted($this->interruptedSignal);
+            }
+            if ($this->deadlineReached) {
+                throw new RunDeadlineReached('The psalm online run deadline was reached');
+            }
         }
         $effectiveTimeout = $ignoreRunDeadline || $this->runWindow === null
             ? $timeout
@@ -87,8 +94,16 @@ final class ProcessRunner
         } catch (Throwable $e) {
             if ($capture !== null) {
                 $this->recorder?->finishProcess($capture['id'], [
-                    'outcome' => $e instanceof RunInterrupted ? 'interrupted' : 'start-failed',
-                    'reason_code' => $e instanceof RunInterrupted ? 'run/signal' : 'process/start-failed',
+                    'outcome' => match (true) {
+                        $e instanceof RunInterrupted => 'interrupted',
+                        $e instanceof RunDeadlineReached => 'deadline-reached',
+                        default => 'start-failed',
+                    },
+                    'reason_code' => match (true) {
+                        $e instanceof RunInterrupted => 'run/signal',
+                        $e instanceof RunDeadlineReached => 'run/deadline-reached',
+                        default => 'process/start-failed',
+                    },
                     'error_class' => $e::class,
                 ]);
             }
@@ -111,7 +126,7 @@ final class ProcessRunner
                 return $result;
             } catch (CancelledException $e) {
                 $previous = $e->getPrevious();
-                if ($previous instanceof RunInterrupted) {
+                if ($previous instanceof RunInterrupted || $previous instanceof RunDeadlineReached) {
                     throw $previous;
                 }
                 $deadlineReached = !$ignoreRunDeadline && $this->runWindow?->expired() === true;
@@ -141,6 +156,11 @@ final class ProcessRunner
                         'outcome' => 'interrupted',
                         'reason_code' => 'run/signal',
                     ]);
+                } elseif ($e instanceof RunDeadlineReached) {
+                    $this->recorder?->finishProcess($capture['id'], [
+                        'outcome' => 'deadline-reached',
+                        'reason_code' => 'run/deadline-reached',
+                    ]);
                 } else {
                     $this->recorder?->finishProcess($capture['id'], [
                         'outcome' => 'failed',
@@ -169,6 +189,21 @@ final class ProcessRunner
         }
     }
 
+    public function stopForDeadline(): void
+    {
+        $this->deadlineReached = true;
+        $this->interruptCancellation->cancel(
+            new RunDeadlineReached('The psalm online run deadline was reached'),
+        );
+        $this->stopAll();
+    }
+
+    /** @psalm-capabilities read-props */
+    public function cancellation(): Cancellation
+    {
+        return $this->interruptCancellation->getCancellation();
+    }
+
     /**
      * @param non-empty-list<string> $command
      * @param array<string, string> $environment
@@ -184,8 +219,13 @@ final class ProcessRunner
         ?string $input = null,
         bool $allowAfterInterrupt = false,
     ): ManagedProcess {
-        if ($this->interruptedSignal !== null && !$allowAfterInterrupt) {
-            throw new RunInterrupted($this->interruptedSignal);
+        if (!$allowAfterInterrupt) {
+            if ($this->interruptedSignal !== null) {
+                throw new RunInterrupted($this->interruptedSignal);
+            }
+            if ($this->deadlineReached) {
+                throw new RunDeadlineReached('The psalm online run deadline was reached');
+            }
         }
         $process = null;
         $processId = null;
@@ -205,7 +245,7 @@ final class ProcessRunner
                 );
             } catch (CancelledException $e) {
                 $previous = $e->getPrevious();
-                if ($previous instanceof RunInterrupted) {
+                if ($previous instanceof RunInterrupted || $previous instanceof RunDeadlineReached) {
                     throw $previous;
                 }
                 throw $e;

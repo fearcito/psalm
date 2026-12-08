@@ -34,6 +34,7 @@ use function file_get_contents;
 use function file_put_contents;
 use function get_object_vars;
 use function hash;
+use function hrtime;
 use function implode;
 use function in_array;
 use function is_array;
@@ -80,6 +81,8 @@ use const T_TRAIT;
  */
 final class StackLauncher
 {
+    private const CLEANUP_TIMEOUT_SECONDS = 10;
+
     private readonly LocalMutex $runtimeImageMutex;
     private readonly LocalMutex $browserImageMutex;
 
@@ -321,6 +324,7 @@ final class StackLauncher
 
     public function stopAll(): void
     {
+        $deadline = hrtime(true) + self::CLEANUP_TIMEOUT_SECONDS * 1_000_000_000;
         for ($attempt = 0; $attempt < 3; $attempt++) {
             foreach ($this->pendingLaunchCleanup as $network => $cleanup) {
                 if ($cleanup === []) {
@@ -338,10 +342,10 @@ final class StackLauncher
                         unset($this->pendingLaunchCleanup[$network]);
                     },
                 );
-                $failedLaunch->stop();
+                $failedLaunch->stop($deadline);
             }
             foreach ($this->runningStacks as $stack) {
-                $stack->stop();
+                $stack->stop($deadline);
             }
             if ($this->pendingLaunchCleanup === [] && $this->runningStacks === []) {
                 return;

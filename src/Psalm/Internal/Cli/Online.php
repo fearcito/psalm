@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Psalm\Internal\Cli;
 
+use Amp\CancelledException;
 use Amp\Future;
 use Amp\TimeoutCancellation;
 use Closure;
@@ -208,7 +209,7 @@ final class Online
             );
             $scanner = new Scanner($processRunner, $psalm, $options->scanTimeout);
             $stackLauncher = new StackLauncher($processRunner, $options->buildTimeout, $options->verifyTimeout);
-            $verifier = new Verifier($stackLauncher, $options->verifyTimeout);
+            $verifier = new Verifier($stackLauncher, $options->verifyTimeout, $processRunner->cancellation());
             $fixer = new Fixer();
             $evolution = new EvolutionStore($options->outputDirectory, $recorder);
             $targets = $repositoryManager->targets($options);
@@ -721,6 +722,51 @@ final class Online
             $checkpoint();
         };
 
+        /** @param StageResult $stage */
+        $consumeStage = static function (
+            string $key,
+            array $stage,
+        ) use (
+            &$active,
+            &$scanActive,
+            &$verificationActive,
+            &$deadlineReached,
+            &$admissionClosed,
+            $verificationQueues,
+            $complete,
+            $recorder,
+        ): void {
+            unset($active[$key]);
+            $index = $stage['index'];
+            $lane = $stage['lane'];
+            $result = $stage['result'];
+            if ($stage['stage'] === 'scan') {
+                $scanActive--;
+                $job = is_array($result['verification_job'] ?? null)
+                    ? $result['verification_job']
+                    : null;
+                if ($job === null) {
+                    $complete($index, $result);
+                } else {
+                    $priority = $job['priority'] * 100_000 - $index;
+                    $verificationQueues[$lane]->insert($job, $priority);
+                    $recorder->event('run.verification_queue', [
+                        'repository' => $job['target'],
+                        'lane' => $lane,
+                        'queued' => $verificationQueues['deterministic']->count()
+                            + $verificationQueues['sonnet']->count(),
+                    ]);
+                }
+            } else {
+                $verificationActive[$lane]--;
+                $complete($index, $result);
+            }
+            if ($result['deadline_reached']) {
+                $deadlineReached = true;
+                $admissionClosed = true;
+            }
+        };
+
         try {
             while (!$admissionClosed
                 || $active !== []
@@ -792,37 +838,66 @@ final class Online
                     break;
                 }
 
-                foreach (Future::iterate($active) as $key => $future) {
-                    $stage = $future->await();
-                    unset($active[$key]);
-                    $index = $stage['index'];
-                    $lane = $stage['lane'];
-                    $result = $stage['result'];
-                    if ($stage['stage'] === 'scan') {
-                        $scanActive--;
-                        $job = is_array($result['verification_job'] ?? null)
-                            ? $result['verification_job']
-                            : null;
-                        if ($job === null) {
-                            $complete($index, $result);
-                        } else {
-                            $priority = $job['priority'] * 100_000 - $index;
-                            $verificationQueues[$lane]->insert($job, $priority);
-                            $recorder->event('run.verification_queue', [
-                                'repository' => $job['target'],
-                                'lane' => $lane,
-                                'queued' => $verificationQueues['deterministic']->count()
-                                    + $verificationQueues['sonnet']->count(),
+                $waitCancellation = $runWindow === null
+                    ? null
+                    : new TimeoutCancellation(max(0.001, $runWindow->remainingSeconds()));
+                try {
+                    foreach (Future::iterate($active, $waitCancellation) as $key => $future) {
+                        $consumeStage($key, $future->await());
+                        break;
+                    }
+                } catch (CancelledException $e) {
+                    if ($runWindow === null || !$runWindow->expired()) {
+                        throw $e;
+                    }
+                    $deadlineReached = true;
+                    $recorder->event('run.deadline_reached', ['reason_code' => 'run/deadline-reached']);
+                    self::progress($options, 'run deadline reached; stopping active work');
+                    $processRunner->stopForDeadline();
+                    foreach ($interruptibleSemaphores as $semaphore) {
+                        $semaphore->stopForDeadline();
+                    }
+                    foreach (Future::iterate($active) as $key => $future) {
+                        try {
+                            $consumeStage($key, $future->await());
+                        } catch (Throwable $stageFailure) {
+                            unset($active[$key]);
+                            $recorder->event('run.deadline_stage_failed', [
+                                'stage' => $key,
+                                'error_class' => $stageFailure::class,
                             ]);
                         }
-                    } else {
-                        $verificationActive[$lane]--;
-                        $complete($index, $result);
                     }
-                    if ($result['deadline_reached'] ?? false) {
-                        $deadlineReached = true;
-                        $admissionClosed = true;
+                    $scanActive = 0;
+                    $verificationActive = ['deterministic' => 0, 'sonnet' => 0];
+                    $recorder->event('run.deadline_active_stopped', [
+                        'scanning' => $scanActive,
+                        'verifying' => array_sum($verificationActive),
+                    ]);
+                    foreach (['deterministic', 'sonnet'] as $lane) {
+                        while (!$verificationQueues[$lane]->isEmpty()) {
+                            $job = $verificationQueues[$lane]->extract();
+                            $complete($job['index'], self::deferredVerification($job, $recorder));
+                        }
                     }
+                    foreach ($activeStates as $index => $state) {
+                        $repositoryRun = $state['repository_run'];
+                        $repositoryRun['status'] = 'deadline-reached';
+                        if (($state['repository_run']['status'] ?? null) !== 'deadline-reached') {
+                            $recorder->event('repository.deadline_reached', [
+                                'repository' => $targets[$index],
+                                'reason_code' => 'run/deadline-reached',
+                            ]);
+                        }
+                        $complete($index, [
+                            'repository_run' => $repositoryRun,
+                            'findings' => $state['findings'],
+                            'repository_errors' => $state['repository_errors'],
+                            'deadline_reached' => true,
+                            'verification_job' => null,
+                        ]);
+                    }
+                    $active = [];
                     break;
                 }
             }
@@ -1737,9 +1812,7 @@ final class Online
                     'finding' => $fingerprint,
                     'lane' => $lane,
                 ]);
-                if (count($findings) === 1 || count($findings) % 10 === 0) {
-                    $checkpoint($repositoryRun, $findings, $repositoryErrors);
-                }
+                $checkpoint($repositoryRun, $findings, $repositoryErrors);
                 $recorder->progress([
                     'repository' => $target,
                     'phase' => 'verify',

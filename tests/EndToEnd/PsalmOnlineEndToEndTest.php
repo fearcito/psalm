@@ -11,6 +11,7 @@ use PHPUnit\Framework\TestCase;
 use Psalm\Internal\Online\AdjustableSemaphore;
 use Psalm\Internal\Online\EvolutionStore;
 use Psalm\Internal\Online\Fixer;
+use Psalm\Internal\Online\HttpProbe;
 use Psalm\Internal\Online\OnlineControl;
 use Psalm\Internal\Online\Options;
 use Psalm\Internal\Online\ProcessRunner;
@@ -31,6 +32,7 @@ use RuntimeException;
 use Symfony\Component\Filesystem\Filesystem;
 
 use function Amp\Ipc\connect;
+use function Amp\Socket\listen;
 use function Amp\async;
 use function Amp\delay;
 use function array_column;
@@ -56,6 +58,7 @@ use function getenv;
 use function glob;
 use function hash;
 use function hash_file;
+use function hrtime;
 use function implode;
 use function is_array;
 use function is_file;
@@ -444,6 +447,26 @@ SH;
         }
 
         $this->expectException(RunInterrupted::class);
+        $semaphore->acquire();
+    }
+
+    public function testOnlineDeadlineReleasesCapacityWaiters(): void
+    {
+        $semaphore = new AdjustableSemaphore(1);
+        $lock = $semaphore->acquire();
+        $waiting = async(static fn() => $semaphore->acquire());
+        delay(0.01);
+
+        $semaphore->stopForDeadline();
+        try {
+            $waiting->await(new TimeoutCancellation(0.5));
+            self::fail('The expired capacity waiter acquired a lock');
+        } catch (RunDeadlineReached) {
+        } finally {
+            $lock->release();
+        }
+
+        $this->expectException(RunDeadlineReached::class);
         $semaphore->acquire();
     }
 
@@ -1091,6 +1114,74 @@ PHP);
         self::assertSame('cleanup', $cleanup->stdout);
     }
 
+    public function testDeadlineRunnerRejectsNewWorkButAllowsCleanup(): void
+    {
+        $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnlineDeadline-' . bin2hex(random_bytes(8));
+        $filesystem = new Filesystem();
+        try {
+            $recorder = new RunRecorder($workspace . '/run');
+            $runner = new ProcessRunner(null, $recorder);
+            $running = async(static fn() => $runner->run(
+                [PHP_BINARY, '-r', 'usleep(30000000);'],
+                __DIR__,
+                60,
+            ));
+            delay(0.05);
+            $runner->stopForDeadline();
+            try {
+                $running->await(new TimeoutCancellation(2));
+                self::fail('The running process survived the deadline');
+            } catch (RunDeadlineReached) {
+            }
+            $events = file_get_contents($workspace . '/run/events.ndjson');
+            self::assertIsString($events);
+            self::assertStringContainsString('"outcome":"deadline-reached"', $events);
+            self::assertStringContainsString('"reason_code":"run/deadline-reached"', $events);
+            try {
+                $runner->run([PHP_BINARY, '-r', 'echo "late";'], __DIR__, 5);
+                self::fail('Expired runners must reject new work');
+            } catch (RunDeadlineReached) {
+            }
+            $cleanup = $runner->run(
+                [PHP_BINARY, '-r', 'echo "cleanup";'],
+                __DIR__,
+                5,
+                ignoreRunDeadline: true,
+            );
+            self::assertSame('cleanup', $cleanup->stdout);
+        } finally {
+            $filesystem->remove($workspace);
+        }
+    }
+
+    public function testDeadlineCancelsHangingHttpResponse(): void
+    {
+        $server = listen('127.0.0.1:0');
+        $runner = new ProcessRunner();
+        $response = async(static fn() => HttpProbe::exchange(
+            (string) $server->getAddress(),
+            "GET / HTTP/1.0\r\nConnection: close\r\n\r\n",
+            30,
+            $runner->cancellation(),
+        ));
+        $peer = $server->accept(new TimeoutCancellation(1));
+        self::assertNotNull($peer);
+        try {
+            delay(0.05);
+            $started = microtime(true);
+            $runner->stopForDeadline();
+            try {
+                $response->await(new TimeoutCancellation(1));
+                self::fail('The hanging HTTP response survived the run deadline');
+            } catch (RunDeadlineReached) {
+            }
+            self::assertLessThan(0.5, microtime(true) - $started);
+        } finally {
+            $peer->close();
+            $server->close();
+        }
+    }
+
     public function testOnlineStackRetriesCleanupThatCouldNotStartDuringInterruption(): void
     {
         $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnlineCleanup-' . bin2hex(random_bytes(8));
@@ -1124,6 +1215,43 @@ PHP);
         } finally {
             $filesystem->remove($workspace);
         }
+    }
+
+    public function testOnlineStackBoundsCleanupAfterDeadline(): void
+    {
+        $runner = new ProcessRunner();
+        $runner->stopForDeadline();
+        $first = new RunningStack(
+            $runner,
+            8080,
+            '',
+            [],
+            [[PHP_BINARY, '-r', 'usleep(30000000);']],
+            60,
+            cleanupTimeout: 1,
+        );
+        $second = new RunningStack(
+            $runner,
+            8081,
+            '',
+            [],
+            [[PHP_BINARY, '-r', 'usleep(30000000);']],
+            60,
+            cleanupTimeout: 1,
+        );
+
+        $started = microtime(true);
+        $deadline = hrtime(true) + 1_000_000_000;
+        $first->stop($deadline);
+        $second->stop($deadline);
+
+        self::assertLessThan(2.0, microtime(true) - $started);
+        self::assertFalse($first->isStopped());
+        self::assertFalse($second->isStopped());
+
+        $retryStarted = microtime(true);
+        $first->stop();
+        self::assertLessThan(0.1, microtime(true) - $retryStarted);
     }
 
     public function testOnlineBoundsAndRecordsProcessOutput(): void

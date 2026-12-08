@@ -4,13 +4,14 @@ declare(strict_types=1);
 
 namespace Psalm\Internal\Online;
 
+use Amp\Cancellation;
 use Amp\CancelledException;
+use Amp\CompositeCancellation;
 use Amp\Socket\ConnectException;
 use Amp\TimeoutCancellation;
 use RuntimeException;
 use Throwable;
 
-use function Amp\ByteStream\buffer;
 use function Amp\Socket\connect;
 use function Amp\delay;
 use function abs;
@@ -105,6 +106,7 @@ final class Verifier
     public function __construct(
         private readonly StackLauncher $stackLauncher,
         private readonly int $timeout,
+        private readonly ?Cancellation $runCancellation = null,
     ) {
     }
 
@@ -773,6 +775,8 @@ final class Verifier
                         [],
                         min(self::MAX_ROUTE_REQUEST_SECONDS, $remaining),
                     );
+                } catch (RunDeadlineReached|RunInterrupted $e) {
+                    throw $e;
                 } catch (Throwable) {
                     $retry = true;
                     continue;
@@ -806,11 +810,11 @@ final class Verifier
                     ];
                 }
                 $previousMissStatuses = $passStatuses;
-                delay(0.25);
+                $this->delayForRetry(0.25);
                 continue;
             }
             $previousMissStatuses = null;
-            delay(0.5);
+            $this->delayForRetry(0.5);
         } while (microtime(true) < $deadline);
 
         return [
@@ -1595,12 +1599,12 @@ final class Verifier
         }
         $request .= "\r\n" . $body;
 
-        $timeout ??= (float) $this->timeout;
-        $socket = connect('127.0.0.1:' . $port, cancellation: new TimeoutCancellation($timeout));
-        $socket->write($request);
-        $socket->end();
-
-        return buffer($socket, new TimeoutCancellation($timeout), 1_048_576);
+        return HttpProbe::exchange(
+            '127.0.0.1:' . $port,
+            $request,
+            $timeout ?? (float) $this->timeout,
+            $this->runCancellation,
+        );
     }
 
     /**
@@ -2012,15 +2016,44 @@ final class Verifier
         $deadline = microtime(true) + (float) $this->timeout;
         do {
             try {
-                $socket = connect('127.0.0.1:' . $port, cancellation: new TimeoutCancellation(1));
+                $socket = connect('127.0.0.1:' . $port, cancellation: $this->requestCancellation(1));
                 $socket->close();
                 return;
-            } catch (ConnectException|CancelledException) {
-                delay(0.05);
+            } catch (CancelledException $e) {
+                self::rethrowRunCancellation($e);
+            } catch (ConnectException) {
             }
+            $this->delayForRetry(0.05);
         } while (microtime(true) < $deadline);
 
         throw new RuntimeException('PHP verification server did not start on port ' . $port);
+    }
+
+    private function requestCancellation(float $timeout): Cancellation
+    {
+        $timeoutCancellation = new TimeoutCancellation($timeout);
+        return $this->runCancellation === null
+            ? $timeoutCancellation
+            : new CompositeCancellation($timeoutCancellation, $this->runCancellation);
+    }
+
+    private function delayForRetry(float $seconds): void
+    {
+        try {
+            delay($seconds, cancellation: $this->runCancellation);
+        } catch (CancelledException $e) {
+            self::rethrowRunCancellation($e);
+            throw $e;
+        }
+    }
+
+    /** @psalm-pure */
+    private static function rethrowRunCancellation(CancelledException $e): void
+    {
+        $previous = $e->getPrevious();
+        if ($previous instanceof RunDeadlineReached || $previous instanceof RunInterrupted) {
+            throw $previous;
+        }
     }
 
     private function awaitFile(string $path): bool
