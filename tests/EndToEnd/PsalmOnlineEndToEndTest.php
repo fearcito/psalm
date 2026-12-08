@@ -317,6 +317,23 @@ SH;
                 'strategy' => 'deterministic',
             ],
             [
+                'event' => 'finding.original_verification.finished',
+                'repository' => 'other/app',
+                'finding' => 'finding-1',
+                'outcome' => 'not-reproduced',
+                'reason_code' => 'verify/route-not-served',
+                'sink_reached' => false,
+            ],
+            [
+                'event' => 'finding.verification.selected',
+                'repository' => 'other/app',
+                'finding' => 'finding-1',
+                'outcome' => 'not-reproduced',
+                'reason_code' => 'verify/route-not-served',
+                'sink_reached' => false,
+                'strategy' => 'deterministic',
+            ],
+            [
                 'event' => 'repository.verification.budget_exhausted',
                 'repository' => 'acme/app',
                 'attempts' => 8,
@@ -376,8 +393,9 @@ SH;
             self::assertMatchesRegularExpression('/Operational v\/r\/t\s+2/', $result->stdout);
             self::assertStringContainsString('1 / 1 / 0', $result->stdout);
             self::assertStringContainsString('Where to improve', $result->stdout);
-            self::assertStringContainsString('1 tested · 1 reached sink', $result->stdout);
+            self::assertStringContainsString('2 tested · 1 reached sink', $result->stdout);
             self::assertStringContainsString('Reasons: exploited 1', $result->stdout);
+            self::assertStringContainsString('route missed 1', $result->stdout);
             self::assertStringContainsString('budget skipped 1', $result->stdout);
             self::assertStringContainsString('verification budget exhausted after 8 attempts', $result->stdout);
         } finally {
@@ -2496,6 +2514,7 @@ PHP);
         self::assertIsString($command);
         self::assertStringContainsString('PSALM_ONLINE_AUTH_VALUE', $command);
         self::assertStringContainsString('--cookie-jar', $command);
+        self::assertStringContainsString('if [ -z "${PSALM_ONLINE_COOKIE_JAR:-}" ]; then', $command);
         self::assertStringContainsString('trap \'rm -f "$PSALM_ONLINE_COOKIE_JAR"\' EXIT', $command);
         self::assertStringNotContainsString('fixture-password', $command);
     }

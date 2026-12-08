@@ -197,16 +197,17 @@ final class PsalmOnlineDashboard
         ) {
             $fingerprint = is_string($event['finding'] ?? null) ? $event['finding'] : null;
             if ($fingerprint !== null) {
-                $this->verifiedFindings[$fingerprint] = true;
+                $identity = ($repository ?? '') . "\0" . $fingerprint;
+                $this->verifiedFindings[$identity] = true;
                 if (($event['sink_reached'] ?? false) === true) {
-                    $this->sinkReachedFindings[$fingerprint] = true;
+                    $this->sinkReachedFindings[$identity] = true;
                 }
             }
             if (($event['outcome'] ?? null) === 'exploited'
                 && $fingerprint !== null
-                && !isset($this->exploitedFindings[$fingerprint])
+                && !isset($this->exploitedFindings[($repository ?? '') . "\0" . $fingerprint])
             ) {
-                $this->exploitedFindings[$fingerprint] = true;
+                $this->exploitedFindings[($repository ?? '') . "\0" . $fingerprint] = true;
                 $this->exploits++;
                 $this->activity('EXPLOIT reproduced · ' . ($repository ?? 'unknown repository'));
             }
@@ -218,24 +219,25 @@ final class PsalmOnlineDashboard
             if ($fingerprint === null || $reasonCode === null) {
                 return;
             }
-            $previousReason = $this->verificationReasonByFinding[$fingerprint] ?? null;
+            $identity = ($repository ?? '') . "\0" . $fingerprint;
+            $previousReason = $this->verificationReasonByFinding[$identity] ?? null;
             if ($previousReason !== null && isset($this->verificationReasons[$previousReason])) {
                 $this->verificationReasons[$previousReason]--;
                 if ($this->verificationReasons[$previousReason] <= 0) {
                     unset($this->verificationReasons[$previousReason]);
                 }
             }
-            $this->verificationReasonByFinding[$fingerprint] = $reasonCode;
+            $this->verificationReasonByFinding[$identity] = $reasonCode;
             $this->verificationReasons[$reasonCode] = ($this->verificationReasons[$reasonCode] ?? 0) + 1;
-            $this->verifiedFindings[$fingerprint] = true;
+            $this->verifiedFindings[$identity] = true;
             if (($event['sink_reached'] ?? false) === true) {
-                $this->sinkReachedFindings[$fingerprint] = true;
+                $this->sinkReachedFindings[$identity] = true;
             } else {
-                unset($this->sinkReachedFindings[$fingerprint]);
+                unset($this->sinkReachedFindings[$identity]);
             }
             if (($event['outcome'] ?? null) === 'exploited') {
-                if (!isset($this->exploitedFindings[$fingerprint])) {
-                    $this->exploitedFindings[$fingerprint] = true;
+                if (!isset($this->exploitedFindings[$identity])) {
+                    $this->exploitedFindings[$identity] = true;
                     $this->exploits++;
                     $this->activity('EXPLOIT reproduced · ' . ($repository ?? 'unknown repository'));
                 }

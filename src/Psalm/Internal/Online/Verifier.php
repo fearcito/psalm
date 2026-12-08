@@ -1628,8 +1628,9 @@ final class Verifier
             && is_string($authentication['path'] ?? null)
             && is_string($authentication['credential_field'] ?? null)
         ) {
-            $parts[] = 'PSALM_ONLINE_COOKIE_JAR="${PSALM_ONLINE_COOKIE_JAR:-$(mktemp)}";';
-            $parts[] = 'trap \'rm -f "$PSALM_ONLINE_COOKIE_JAR"\' EXIT;';
+            $parts[] = 'if [ -z "${PSALM_ONLINE_COOKIE_JAR:-}" ]; then';
+            $parts[] = 'PSALM_ONLINE_COOKIE_JAR="$(mktemp)";';
+            $parts[] = 'trap \'rm -f "$PSALM_ONLINE_COOKIE_JAR"\' EXIT; fi;';
             $parts[] = 'curl -sS --globoff --max-time ' . $timeout
                 . ' --request POST --cookie-jar "$PSALM_ONLINE_COOKIE_JAR" --output /dev/null'
                 . ' --header ' . self::shellQuote('Content-Type: application/x-www-form-urlencoded')
