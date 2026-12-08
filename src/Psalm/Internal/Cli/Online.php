@@ -17,6 +17,7 @@ use Psalm\Internal\Online\Fixer;
 use Psalm\Internal\Online\OnlineControl;
 use Psalm\Internal\Online\Options;
 use Psalm\Internal\Online\ProcessRunner;
+use Psalm\Internal\Online\ProcessTimedOut;
 use Psalm\Internal\Online\PublicReport;
 use Psalm\Internal\Online\RepositoryManager;
 use Psalm\Internal\Online\RepositoryStackUnavailable;
@@ -1060,6 +1061,7 @@ final class Online
                 $phaseStarted,
                 $phases,
                 $repositoryRun,
+                $findings,
                 $repositoryErrors,
                 $recorder,
                 $checkpoint,
@@ -1283,6 +1285,7 @@ final class Online
                 $phaseStarted,
                 $phases,
                 $repositoryRun,
+                $findings,
                 $repositoryErrors,
                 $recorder,
                 $checkpoint,
@@ -1400,9 +1403,15 @@ final class Online
     /**
      * @param array<string, array<string, int|string>> $phases
      * @param array<string, mixed> $repositoryRun
+     * @param list<array<string, mixed>> $findings
      * @param list<array<string, mixed>> $repositoryErrors
      * @param Closure(array<string, mixed>, list<array<string, mixed>>, list<array<string, mixed>>): void $checkpoint
-     * @return RepositoryResult
+     * @return array{
+     *     repository_run: array<string, mixed>,
+     *     findings: list<array<string, mixed>>,
+     *     repository_errors: list<array<string, mixed>>,
+     *     deadline_reached: false
+     * }
      */
     private static function failedRepository(
         Throwable $e,
@@ -1412,16 +1421,18 @@ final class Online
         float $phaseStarted,
         array $phases,
         array $repositoryRun,
+        array $findings,
         array $repositoryErrors,
         RunRecorder $recorder,
         Closure $checkpoint,
         Options $options,
     ): array {
-        $diagnostic = $recorder->diagnostic($e, 'repository/failed');
+        $reasonCode = self::repositoryFailureReason($e, $phase);
+        $diagnostic = $recorder->diagnostic($e, $reasonCode);
         $phases[$phase] = [
             'outcome' => 'failed',
             'duration_ms' => self::elapsedMilliseconds($phaseStarted),
-            'reason_code' => 'repository/failed',
+            'reason_code' => $reasonCode,
         ];
         $repositoryRun['phases'] = $phases;
         $repositoryRun['status'] = 'failed';
@@ -1434,25 +1445,30 @@ final class Online
         $repositoryErrors[] = [
             'repository' => $target,
             'error' => $e->getMessage(),
-            'reason_code' => 'repository/failed',
+            'reason_code' => $reasonCode,
             'diagnostic_id' => $diagnostic['id'],
         ];
         $recorder->event('repository.failed', [
             'repository' => $target,
             'outcome' => 'failed',
-            'reason_code' => 'repository/failed',
+            'reason_code' => $reasonCode,
             'diagnostic_id' => $diagnostic['id'],
             'duration_ms' => self::elapsedMilliseconds($repositoryStarted),
         ]);
-        $checkpoint($repositoryRun, [], $repositoryErrors);
+        $checkpoint($repositoryRun, $findings, $repositoryErrors);
         self::progress($options, 'repository failed: ' . $target . ': ' . $e->getMessage());
         return [
             'repository_run' => $repositoryRun,
-            'findings' => [],
+            'findings' => $findings,
             'repository_errors' => $repositoryErrors,
             'deadline_reached' => false,
-            'verification_job' => null,
         ];
+    }
+
+    /** @psalm-pure */
+    private static function repositoryFailureReason(Throwable $e, string $phase): string
+    {
+        return 'repository/' . $phase . ($e instanceof ProcessTimedOut ? '-timeout' : '-failed');
     }
 
     /**
@@ -1507,8 +1523,6 @@ final class Online
         $repositoryErrors = [];
         /** @var array<string, array<string, int|string>> $phases */
         $phases = [];
-        /** @var list<string> $diagnosticIds */
-        $diagnosticIds = [];
         $phase = 'materialize';
         $phaseStarted = microtime(true);
 
@@ -1622,32 +1636,20 @@ final class Online
                 'deadline_reached' => true,
             ];
         } catch (Throwable $e) {
-            $diagnostic = $recorder->diagnostic($e, 'repository/failed');
-            $phases[$phase] = [
-                'outcome' => 'failed',
-                'duration_ms' => self::elapsedMilliseconds($phaseStarted),
-                'reason_code' => 'repository/failed',
-            ];
-            $repositoryRun['phases'] = $phases;
-            $repositoryRun['status'] = 'failed';
-            $repositoryRun['duration_ms'] = self::elapsedMilliseconds($repositoryStarted);
-            $diagnosticIds[] = $diagnostic['id'];
-            $repositoryRun['diagnostic_ids'] = $diagnosticIds;
-            $repositoryErrors[] = [
-                'repository' => $target,
-                'error' => $e->getMessage(),
-                'reason_code' => 'repository/failed',
-                'diagnostic_id' => $diagnostic['id'],
-            ];
-            $recorder->event('repository.failed', [
-                'repository' => $target,
-                'outcome' => 'failed',
-                'reason_code' => 'repository/failed',
-                'diagnostic_id' => $diagnostic['id'],
-                'duration_ms' => self::elapsedMilliseconds($repositoryStarted),
-            ]);
-            $checkpoint($repositoryRun, $findings, $repositoryErrors);
-            self::progress($options, 'repository failed: ' . $target . ': ' . $e->getMessage());
+            return self::failedRepository(
+                $e,
+                $target,
+                $repositoryStarted,
+                $phase,
+                $phaseStarted,
+                $phases,
+                $repositoryRun,
+                $findings,
+                $repositoryErrors,
+                $recorder,
+                $checkpoint,
+                $options,
+            );
         }
 
         return [

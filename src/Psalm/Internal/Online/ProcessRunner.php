@@ -143,7 +143,7 @@ final class ProcessRunner
                         $e,
                     );
                 }
-                throw new RuntimeException('Command timed out: ' . implode(' ', $command), 0, $e);
+                throw new ProcessTimedOut('Command timed out: ' . implode(' ', $command), 0, $e);
             }
         } catch (Throwable $e) {
             if ($capture !== null && !($e->getPrevious() instanceof CancelledException)) {

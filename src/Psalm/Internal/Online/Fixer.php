@@ -262,7 +262,11 @@ final class Fixer
         }
         $escaped = "htmlspecialchars((string) (" . $sinkExpression
             . "), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8')";
-        $lines[$index] = str_replace($sinkExpression, $escaped, $line);
+        $fixedLine = self::escapeHtmlExpression($line, $sinkExpression, $escaped);
+        if ($fixedLine === null) {
+            return null;
+        }
+        $lines[$index] = $fixedLine;
         return ['operator' => 'html-output-escape-v1', 'code' => implode('', $lines)];
     }
 
@@ -275,23 +279,32 @@ final class Fixer
         string $line,
         string $sourceExpression,
     ): ?string {
-        if (is_array($finding['static'] ?? null)
+        $selected = is_array($finding['static'] ?? null)
             && is_string($finding['static']['selected_text'] ?? null)
-            && str_contains($line, $finding['static']['selected_text'])
-        ) {
-            if (preg_match('/<\?=\s*(.*?)\s*\?>/s', $finding['static']['selected_text'], $shortEcho) === 1
-                && isset($shortEcho[1])
-            ) {
-                return trim($shortEcho[1]);
+            ? trim($finding['static']['selected_text'])
+            : null;
+        if ($selected !== null && str_starts_with($selected, '<?=')) {
+            $shortEcho = trim(substr($selected, 3));
+            if (str_ends_with($shortEcho, '?>')) {
+                $shortEcho = trim(substr($shortEcho, 0, -2));
             }
-            return $finding['static']['selected_text'];
+            if (str_ends_with($shortEcho, ';')) {
+                $shortEcho = trim(substr($shortEcho, 0, -1));
+            }
+            if ($shortEcho !== '' && str_contains($line, $shortEcho)) {
+                return $shortEcho;
+            }
         }
         if (str_contains($line, $sourceExpression)) {
             return $sourceExpression;
         }
         $trace = $finding['trace'] ?? null;
         if (!is_array($trace)) {
-            return null;
+            return $selected !== null
+                && preg_match('/^(?:echo|print)\b/i', $selected) !== 1
+                && str_contains($line, $selected)
+                ? $selected
+                : null;
         }
         for ($traceIndex = count($trace) - 1; $traceIndex >= 0; $traceIndex--) {
             $node = $trace[$traceIndex] ?? null;
@@ -304,7 +317,62 @@ final class Fixer
             }
             return $node['label'];
         }
+        if ($selected !== null
+            && preg_match('/^(?:echo|print)\b/i', $selected) !== 1
+            && str_contains($line, $selected)
+        ) {
+            return $selected;
+        }
         return null;
+    }
+
+    /** @psalm-pure */
+    private static function escapeHtmlExpression(string $line, string $expression, string $escaped): ?string
+    {
+        if (preg_match('/^\$[A-Za-z_][A-Za-z0-9_]*$/', $expression) !== 1) {
+            if (!str_contains($line, $expression)) {
+                return null;
+            }
+            return str_replace($expression, $escaped, $line);
+        }
+
+        $tokens = array_slice(token_get_all('<?php ' . $line), 1);
+        $result = '';
+        $inString = false;
+        $inHeredoc = false;
+        $replaced = false;
+        $count = count($tokens);
+        for ($index = 0; $index < $count; $index++) {
+            $token = $tokens[$index];
+            $text = is_array($token) ? $token[1] : $token;
+            $id = is_array($token) ? $token[0] : null;
+            if ($text === '"' && !$inHeredoc) {
+                $inString = !$inString;
+            } elseif ($id === T_START_HEREDOC || $id === T_END_HEREDOC) {
+                $inHeredoc = !$inHeredoc;
+            }
+            if ($inString
+                && $id === T_CURLY_OPEN
+                && self::text($tokens, $index + 1) === $expression
+                && self::text($tokens, $index + 2) === '}'
+            ) {
+                $result .= '" . ' . $escaped . ' . "';
+                $replaced = true;
+                $index += 2;
+                continue;
+            }
+            if ($id === T_VARIABLE && $text === $expression) {
+                if ($inHeredoc) {
+                    return null;
+                }
+                $result .= $inString ? '" . ' . $escaped . ' . "' : $escaped;
+                $replaced = true;
+                continue;
+            }
+            $result .= $text;
+        }
+
+        return $replaced ? $result : null;
     }
 
     /** @psalm-pure */

@@ -77,9 +77,11 @@ final class RunningStack
             return;
         }
         $pending = [];
-        $deadline ??= hrtime(true) + $this->cleanupTimeout * 1_000_000_000;
-        $this->cleanupDeadline = min($this->cleanupDeadline ?? $deadline, $deadline);
-        $deadline = $this->cleanupDeadline;
+        if ($deadline === null) {
+            $deadline = $this->cleanupDeadline ?? hrtime(true) + $this->cleanupTimeout * 1_000_000_000;
+        } else {
+            $this->cleanupDeadline = $deadline;
+        }
         foreach ($this->pendingCleanup as $index => $command) {
             $remaining = (int) ceil(($deadline - hrtime(true)) / 1_000_000_000);
             if ($remaining <= 0) {

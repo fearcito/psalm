@@ -16,6 +16,7 @@ use Psalm\Internal\Online\HttpProbe;
 use Psalm\Internal\Online\OnlineControl;
 use Psalm\Internal\Online\Options;
 use Psalm\Internal\Online\ProcessRunner;
+use Psalm\Internal\Online\ProcessTimedOut;
 use Psalm\Internal\Online\PublicReport;
 use Psalm\Internal\Online\RepositoryManager;
 use Psalm\Internal\Online\ResourceMonitor;
@@ -81,6 +82,7 @@ use function str_replace;
 use function str_starts_with;
 use function strlen;
 use function strrpos;
+use function substr;
 use function substr_count;
 use function sys_get_temp_dir;
 use function trim;
@@ -621,6 +623,65 @@ SH;
         self::assertSame('html-output-escape-v1', $candidate['operator']);
         self::assertStringContainsString(
             "htmlspecialchars((string) (\$_POST['name'] ?? ''), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8')",
+            $candidate['code'],
+        );
+    }
+
+    public function testOnlineHtmlFixerHandlesShortEchoSelectionWithoutAClosingTag(): void
+    {
+        $expression = "\$_POST['email'] ?? ''";
+        $finding = [
+            'line' => 1,
+            'issue_type' => 'TaintedHtml',
+            'input' => ['expression' => "\$_POST['email']"],
+            'static' => ['selected_text' => '<?= ' . $expression . ';'],
+        ];
+        $candidate = (new Fixer())->fix($finding, '<input value="<?= ' . $expression . ';?>">' . "\n");
+
+        self::assertIsArray($candidate);
+        self::assertSame(
+            '<input value="<?= htmlspecialchars((string) (' . $expression
+                . "), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');?>\">\n",
+            $candidate['code'],
+        );
+    }
+
+    public function testOnlineHtmlFixerEscapesTheExpressionInsideASelectedEchoStatement(): void
+    {
+        $expression = "\$_POST['WWW_ROOT']";
+        $line = '<?php echo \'<script src="\'. ' . $expression . ' .\'/js/jquery.js"></script>\';' . "\n";
+        $finding = [
+            'line' => 1,
+            'issue_type' => 'TaintedHtml',
+            'input' => ['expression' => $expression],
+            'static' => ['selected_text' => trim(substr($line, 6))],
+        ];
+        $candidate = (new Fixer())->fix($finding, $line);
+
+        self::assertIsArray($candidate);
+        self::assertStringContainsString(
+            "htmlspecialchars((string) (\$_POST['WWW_ROOT']), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8')",
+            $candidate['code'],
+        );
+        self::assertStringNotContainsString('htmlspecialchars((string) (echo', $candidate['code']);
+    }
+
+    public function testOnlineHtmlFixerSplitsAnInterpolatedTraceVariable(): void
+    {
+        $line = '<?php echo "<p>Nombre: $nombre</p>";' . "\n";
+        $finding = [
+            'line' => 1,
+            'issue_type' => 'TaintedHtml',
+            'input' => ['expression' => '\$_GET["nombre"]'],
+            'static' => ['selected_text' => trim(substr($line, 6))],
+            'trace' => [['label' => '$nombre']],
+        ];
+        $candidate = (new Fixer())->fix($finding, $line);
+
+        self::assertIsArray($candidate);
+        self::assertSame(
+            '<?php echo "<p>Nombre: " . htmlspecialchars((string) ($nombre), ENT_QUOTES | ENT_SUBSTITUTE, '
+                . "'UTF-8') . \"</p>\";\n",
             $candidate['code'],
         );
     }
@@ -1213,6 +1274,7 @@ PHP);
                 );
                 self::fail('The process should have timed out');
             } catch (RuntimeException $e) {
+                self::assertInstanceOf(ProcessTimedOut::class, $e);
                 self::assertStringContainsString('timed out', $e->getMessage());
             }
             $events = array_values(array_filter(explode(
@@ -1387,6 +1449,43 @@ PHP);
         $retryStarted = microtime(true);
         $first->stop();
         self::assertLessThan(0.1, microtime(true) - $retryStarted);
+    }
+
+    public function testOnlineStackRetriesCleanupWithANewCoordinatorDeadline(): void
+    {
+        $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnlineCleanup-' . bin2hex(random_bytes(8));
+        $filesystem = new Filesystem();
+        $filesystem->mkdir($workspace);
+        $attempts = $workspace . DIRECTORY_SEPARATOR . 'attempts';
+        $cleanup = $workspace . DIRECTORY_SEPARATOR . 'cleanup.php';
+        file_put_contents($cleanup, <<<'PHP'
+        <?php
+        $attempts = $argv[1];
+        $count = is_file($attempts) ? (int) file_get_contents($attempts) : 0;
+        file_put_contents($attempts, (string) ($count + 1));
+        if ($count === 0) {
+            usleep(3000000);
+        }
+        PHP);
+
+        try {
+            $stack = new RunningStack(
+                new ProcessRunner(),
+                8080,
+                '',
+                [],
+                [[PHP_BINARY, $cleanup, $attempts]],
+                5,
+            );
+            $stack->stop(hrtime(true) + 1_000_000_000);
+            self::assertFalse($stack->isStopped());
+
+            $stack->stop(hrtime(true) + 1_000_000_000);
+            self::assertTrue($stack->isStopped());
+            self::assertSame('2', file_get_contents($attempts));
+        } finally {
+            $filesystem->remove($workspace);
+        }
     }
 
     public function testOnlineBoundsAndRecordsProcessOutput(): void
@@ -1934,7 +2033,7 @@ PHP);
             self::assertIsArray($publicErrors);
             $publicError = $publicErrors[0] ?? null;
             self::assertIsArray($publicError);
-            self::assertSame('repository/failed', $publicError['reason_code'] ?? null);
+            self::assertSame('repository/materialize-failed', $publicError['reason_code'] ?? null);
             self::assertArrayNotHasKey('error', $publicError);
             $publicRuns = $public['repository_runs'] ?? null;
             self::assertIsArray($publicRuns);
