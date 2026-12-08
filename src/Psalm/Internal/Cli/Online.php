@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Psalm\Internal\Cli;
 
 use Amp\Future;
+use Amp\TimeoutCancellation;
 use Closure;
 use InvalidArgumentException;
 use Psalm\Internal\CliUtils;
@@ -825,8 +826,12 @@ final class Online
         } catch (RunInterrupted $e) {
             $processRunner->stopAll($e->signal);
             try {
-                awaitAll($active);
-            } catch (Throwable) {
+                awaitAll($active, new TimeoutCancellation(10));
+            } catch (Throwable $drainFailure) {
+                $recorder->event('run.interrupt_drain_incomplete', [
+                    'active_stages' => count($active),
+                    'error_class' => $drainFailure::class,
+                ]);
             }
             $processRunner->stopAll($e->signal);
             $checkpoint(true);
