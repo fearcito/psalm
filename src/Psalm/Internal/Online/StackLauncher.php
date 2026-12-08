@@ -359,7 +359,7 @@ JS;
                 throw new RuntimeException('Could not create the XSS browser Dockerfile');
             }
             $this->checked(
-                ['docker', 'build', '--tag', $image, '--file', $dockerfile, $context],
+                ['docker', 'build', '--force-rm', '--tag', $image, '--file', $dockerfile, $context],
                 $root,
                 $this->buildTimeout,
             );
@@ -514,7 +514,7 @@ JS;
         $context = dirname($dockerfile);
         $image = 'psalm-online-project:' . $suffix;
         $name = 'psalm-online-project-' . $suffix;
-        $this->built(['docker', 'build', '--tag', $image, '--file', $dockerfile, $context], $root);
+        $this->built(['docker', 'build', '--force-rm', '--tag', $image, '--file', $dockerfile, $context], $root);
         $cleanup = [
             ['docker', 'rm', '-f', $name],
             ['docker', 'image', 'rm', '-f', '--no-prune', $image],
@@ -578,7 +578,7 @@ JS;
         $image = 'psalm-online-php-project:' . $suffix;
         $name = 'psalm-online-php-project-' . $suffix;
         $this->checked(
-            ['docker', 'build', '--tag', $image, '--file', $dockerfile, $root],
+            ['docker', 'build', '--force-rm', '--tag', $image, '--file', $dockerfile, $root],
             $root,
             $this->buildTimeout,
         );
@@ -640,7 +640,7 @@ JS;
             $dockerfile = $proofDirectory . DIRECTORY_SEPARATOR . 'Dockerfile.php-runtime';
             file_put_contents($dockerfile, $definition);
             $this->checked(
-                ['docker', 'build', '--tag', $image, '--file', $dockerfile, $proofDirectory],
+                ['docker', 'build', '--force-rm', '--tag', $image, '--file', $dockerfile, $proofDirectory],
                 $root,
                 $this->buildTimeout,
             );
@@ -1141,8 +1141,10 @@ DOCKERFILE,
 FROM php:__PHP_VERSION__-apache
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        git unzip libcurl4-openssl-dev libonig-dev libxml2-dev libzip-dev default-mysql-client \
-    && docker-php-ext-install curl mbstring mysqli pdo_mysql xml zip \
+        git unzip libcurl4-openssl-dev libfreetype6-dev libjpeg62-turbo-dev libonig-dev libpng-dev \
+        libxml2-dev libzip-dev default-mysql-client \
+    && docker-php-ext-configure gd --with-freetype --with-jpeg \
+    && docker-php-ext-install curl gd mbstring mysqli pdo_mysql sockets xml zip \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=composer:2 /usr/bin/composer /usr/local/bin/composer
 DOCKERFILE);

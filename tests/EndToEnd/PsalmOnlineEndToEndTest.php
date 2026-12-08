@@ -1839,7 +1839,7 @@ PHP);
             $result['events'],
         );
         self::assertStringContainsString(
-            '"command":["docker","build","--tag","psalm-online-php-project:',
+            '"command":["docker","build","--force-rm","--tag","psalm-online-php-project:',
             $result['events'],
         );
         self::assertStringStartsWith('FROM psalm-online-php-runtime:', $result['dockerfile']);
@@ -1952,7 +1952,7 @@ PHP);
             self::assertIsArray($private);
             $events = file_get_contents($runs[0] . '/events.ndjson');
             self::assertIsString($events);
-            $dockerfiles = glob($runs[0] . '/artifacts/*/original/Dockerfile.php-project');
+            $dockerfiles = glob($runs[0] . '/artifacts/*/*/original/Dockerfile.php-project');
             self::assertIsArray($dockerfiles);
             self::assertCount(1, $dockerfiles);
             $dockerfile = file_get_contents($dockerfiles[0]);
