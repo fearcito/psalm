@@ -16,6 +16,9 @@ final class PsalmOnlineDashboard
     /** @var list<string> */
     private array $activity = [];
 
+    private ?string $lastActivityMessage = null;
+    private int $lastActivityRepeats = 0;
+
     private string $runId = '';
     private string $phase = 'Starting';
     private int $started = 0;
@@ -255,12 +258,15 @@ final class PsalmOnlineDashboard
             return;
         }
         if ($name === 'run.progress_summary') {
-            $this->completed = self::integer($event, 'repositories_completed', $this->completed);
+            $this->completed = max(
+                $this->completed,
+                self::integer($event, 'repositories_completed', $this->completed),
+            );
             $this->scanned = max($this->scanned, self::integer($event, 'repositories_scanned', $this->scanned));
             $this->total = self::integer($event, 'repositories_total', $this->total);
-            $this->findings = self::integer($event, 'findings', $this->findings);
-            $this->exploits = self::integer($event, 'exploits', $this->exploits);
-            $this->fixes = self::integer($event, 'proven_fixes', $this->fixes);
+            $this->findings = max($this->findings, self::integer($event, 'findings', $this->findings));
+            $this->exploits = max($this->exploits, self::integer($event, 'exploits', $this->exploits));
+            $this->fixes = max($this->fixes, self::integer($event, 'proven_fixes', $this->fixes));
             $this->repositoryFailures = max(
                 $this->repositoryFailures,
                 self::integer($event, 'repository_failures', $this->repositoryFailures),
@@ -420,7 +426,7 @@ final class PsalmOnlineDashboard
         $pipeline = $this->pipelinePanel($width, $stats, $issueRateLabel);
 
         $improvement = self::panel(' Where to improve ', [
-            $this->bottleneck($stats['static_active'], $stats['verify_waiting'], $stats['verify_running']),
+            $this->bottleneck($stats),
             sprintf(
                 'Static: %s scanned · %s candidates · %.1f repositories/hour.',
                 number_format($this->scanned),
@@ -583,13 +589,31 @@ final class PsalmOnlineDashboard
         return self::sideBySide($lanePanel, $outcomePanel);
     }
 
-    /** @psalm-capabilities read-props */
-    private function bottleneck(int $staticActive, int $verifyWaiting, int $verifyRunning): string
+    /**
+     * @param array{
+     *     static_waiting: int,
+     *     static_active: int,
+     *     deterministic_queued: int,
+     *     deterministic_active: int,
+     *     sonnet_queued: int,
+     *     sonnet_active: int,
+     *     verify_waiting: int,
+     *     verify_running: int
+     * } $stats
+     * @psalm-capabilities read-props
+     */
+    private function bottleneck(array $stats): string
     {
-        if ($verifyWaiting > 0 && $verifyRunning >= $this->dockerLimit) {
+        if ($stats['verify_waiting'] > 0 && $stats['verify_running'] >= $this->dockerLimit) {
             return 'Bottleneck: verification slots are full with work queued; Docker capacity limits throughput.';
         }
-        if ($staticActive >= $this->staticLimit) {
+        if ($stats['deterministic_queued'] > 0 && $stats['deterministic_active'] >= $this->deterministicLimit) {
+            return 'Bottleneck: deterministic verification is full with work queued; its capacity limits throughput.';
+        }
+        if ($stats['sonnet_queued'] > 0 && $stats['sonnet_active'] >= $this->sonnetLimit) {
+            return 'Bottleneck: AI verification is full with work queued; its capacity limits throughput.';
+        }
+        if ($stats['static_active'] >= $this->staticLimit) {
             return 'Bottleneck: static materialization/scanning is saturated; verification still has headroom.';
         }
         if ($this->failures > 0) {
@@ -662,7 +686,15 @@ final class PsalmOnlineDashboard
 
     private function activity(string $message): void
     {
-        $this->activity[] = gmdate('H:i:s', $this->currentEventTime > 0 ? $this->currentEventTime : null) . '  ' . $message;
+        $line = gmdate('H:i:s', $this->currentEventTime > 0 ? $this->currentEventTime : null) . '  ' . $message;
+        if ($message === $this->lastActivityMessage && $this->activity !== []) {
+            $this->lastActivityRepeats++;
+            $this->activity[count($this->activity) - 1] = $line . ' ×' . $this->lastActivityRepeats;
+            return;
+        }
+        $this->lastActivityMessage = $message;
+        $this->lastActivityRepeats = 1;
+        $this->activity[] = $line;
         if (count($this->activity) > 200) {
             $this->activity = array_slice($this->activity, -200);
         }

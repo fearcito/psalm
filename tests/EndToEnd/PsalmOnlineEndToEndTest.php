@@ -420,6 +420,108 @@ SH;
         }
     }
 
+    public function testOnlineDashboardKeepsLiveCountsAndReportsAFullDynamicLane(): void
+    {
+        $events = [
+            [
+                'event' => 'run.started',
+                'run_id' => 'online-saturated',
+                'recorded_at' => '2026-12-08T14:10:48Z',
+                'configuration' => [
+                    'static_parallel' => 12,
+                    'parallel_deterministic' => 10,
+                    'parallel_sonnet' => 2,
+                    'parallel_docker' => 12,
+                ],
+            ],
+            [
+                'event' => 'control.ready',
+                'limits' => ['static' => 12, 'deterministic' => 10, 'sonnet' => 2, 'docker' => 12],
+            ],
+            ['event' => 'discovery.finished', 'target_count' => 19_999],
+        ];
+        for ($index = 0; $index < 12; $index++) {
+            $repository = 'acme/static-' . $index;
+            $events[] = ['event' => 'repository.admitted', 'repository' => $repository, 'lane' => 'deterministic'];
+            $events[] = ['event' => 'repository.materialize.started', 'repository' => $repository];
+        }
+        for ($index = 0; $index < 11; $index++) {
+            $repository = 'acme/dynamic-' . $index;
+            $events[] = ['event' => 'repository.admitted', 'repository' => $repository, 'lane' => 'deterministic'];
+            $events[] = ['event' => 'repository.scan.finished', 'repository' => $repository, 'finding_count' => 1];
+            if ($index < 10) {
+                $events[] = [
+                    'event' => 'repository.verification.started',
+                    'repository' => $repository,
+                    'lane' => 'deterministic',
+                ];
+            }
+        }
+        $events[] = [
+            'event' => 'finding.started',
+            'repository' => 'acme/dynamic-0',
+            'family' => 'cross-site-scripting',
+        ];
+        $events[] = [
+            'event' => 'finding.started',
+            'repository' => 'acme/dynamic-0',
+            'family' => 'cross-site-scripting',
+        ];
+        $events[] = [
+            'event' => 'finding.verification.selected',
+            'repository' => 'acme/dynamic-0',
+            'finding' => 'live-exploit',
+            'outcome' => 'exploited',
+            'reason_code' => 'verify/exploited',
+            'sink_reached' => true,
+        ];
+        $events[] = [
+            'event' => 'run.progress_summary',
+            'repositories_completed' => 0,
+            'repositories_total' => 19_999,
+            'findings' => 0,
+            'exploits' => 0,
+            'proven_fixes' => 0,
+        ];
+
+        $output = $this->renderOnlineDashboard($events);
+
+        self::assertMatchesRegularExpression('/Runtime exploits\s+1/', $output);
+        self::assertStringContainsString(
+            'Bottleneck: deterministic verification is full with work queued; its capacity limits throughput.',
+            $output,
+        );
+        self::assertStringContainsString('verifying acme/dynamic-0 · cross-site-scripting ×2', $output);
+        self::assertSame(1, substr_count($output, 'verifying acme/dynamic-0 · cross-site-scripting'));
+    }
+
+    /**
+     * @param list<array<array-key, mixed>> $events
+     */
+    private function renderOnlineDashboard(array $events): string
+    {
+        $workspace = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'PsalmOnlineDashboard-' . bin2hex(random_bytes(8));
+        $filesystem = new Filesystem();
+        $filesystem->mkdir($workspace);
+        file_put_contents(
+            $workspace . '/events.ndjson',
+            implode("\n", array_map(static fn(array $event): string => json_encode($event, JSON_THROW_ON_ERROR), $events))
+                . "\n",
+        );
+
+        try {
+            $result = (new ProcessRunner())->run(
+                [PHP_BINARY, dirname(__DIR__, 2) . '/bin/psalm-online-dashboard', '--once', $workspace],
+                dirname(__DIR__, 2),
+                10,
+            );
+            self::assertSame(0, $result->exitCode, $result->stderr);
+            return $result->stdout;
+        } finally {
+            $filesystem->remove($workspace);
+        }
+    }
+
     public function testOnlineConcurrencyCanIncreaseAndDecreaseWithoutRevokingActiveWork(): void
     {
         $semaphore = new AdjustableSemaphore(1);
@@ -2731,6 +2833,23 @@ SH);
         self::assertStringNotContainsString('Could not locate the reported sink', $result['events']);
     }
 
+    public function testOnlineInstrumentsHtmlWrittenToAnOutputStream(): void
+    {
+        $result = $this->runOnlineStackFixture('output-stream-html', ['--min-free-disk-gb=1']);
+        $finding = $result['finding'];
+
+        self::assertSame('TaintedHtml', $finding['issue_type'] ?? null);
+        $verification = $finding['verification'] ?? null;
+        self::assertIsArray($verification);
+        self::assertTrue($verification['attack_sink_reached'] ?? false);
+        $proof = $verification['proof'] ?? null;
+        self::assertIsArray($proof);
+        $output = $proof['stdout'] ?? null;
+        self::assertIsString($output);
+        self::assertStringNotContainsString('Parse error', $output);
+        self::assertStringNotContainsString('Could not locate the reported sink', $result['events']);
+    }
+
     public function testOnlineAuthenticatesThroughSameEndpointSessionGate(): void
     {
         $result = $this->runOnlineStackFixture('session-auth');
@@ -2823,6 +2942,23 @@ SH);
         self::assertFalse($verification['control_effect_observed'] ?? true);
         self::assertTrue($verification['benign_control_passed'] ?? false);
         self::assertTrue($verification['exploited'] ?? false);
+    }
+
+    public function testOnlineInstrumentsFileOptionsPassedToCurlSetoptArray(): void
+    {
+        $result = $this->runOnlineStackFixture('curl-file-option', ['--min-free-disk-gb=1']);
+        $finding = $result['finding'];
+
+        self::assertSame('TaintedFile', $finding['issue_type'] ?? null);
+        $verification = $finding['verification'] ?? null;
+        self::assertIsArray($verification);
+        self::assertTrue($verification['attack_sink_reached'] ?? false);
+        $proof = $verification['proof'] ?? null;
+        self::assertIsArray($proof);
+        $output = $proof['stdout'] ?? null;
+        self::assertIsString($output);
+        self::assertStringNotContainsString('Parse error', $output);
+        self::assertStringNotContainsString('Could not locate the reported sink', $result['events']);
     }
 
     public function testOnlineBreaksOutOfAQuotedHtmlAttribute(): void

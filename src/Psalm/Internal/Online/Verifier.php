@@ -1843,28 +1843,23 @@ final class Verifier
             'TaintedInclude' => '/\b(?:include|include_once|require|require_once)\b/i',
             'TaintedSSRF' => '/(?:curl_(?:init|setopt)|file_get_contents|fsockopen|stream_socket_client'
                 . '|->(?:get|post|request|sendRequest))\s*\(/i',
-            'TaintedFile' => '/\b(?:file_get_contents|file_put_contents|fopen|unlink|copy|file|link|mkdir'
-                . '|move_uploaded_file|readfile|rename|rmdir|symlink|touch|glob|scandir|opendir'
+            'TaintedFile' => '/\b(?:curl_setopt(?:_array)?|file_get_contents|file_put_contents|fopen|unlink|copy|file'
+                . '|link|mkdir|move_uploaded_file|readfile|rename|rmdir|symlink|touch|glob|scandir|opendir'
                 . '|highlight_file|show_source)\s*\(/i',
             'TaintedSql' => '/(?:\b(?:mysqli_query|mysqli_real_query|mysqli_multi_query|pg_exec|pg_query'
                 . '|pg_send_query)\s*\(|->\s*(?:query|querySingle|exec|prepare|real_query|multi_query)\s*\()/i',
             'TaintedNosql' => '/(?:->\s*(?:find|findOne|aggregate|update|delete)|\b(?:find|query|aggregate))\s*\(/i',
-            'TaintedHtml', 'TaintedHtmlAttribute', 'TaintedUrlScheme' => '/\b(?:echo|print)\b|<\?=/i',
+            'TaintedHtml', 'TaintedHtmlAttribute', 'TaintedUrlScheme' => '/\b(?:echo|print|exit|die)\b|<\?='
+                . '|(?:\b(?:file_put_contents|fprintf|fputcsv|fputs|fwrite|printf|stream_copy_to_stream'
+                . '|vfprintf|vprintf)'
+                . '|->\s*(?:fputcsv|fwrite))\s*\(/i',
             'TaintedUnserialize' => '/\b(?:unserialize|igbinary_unserialize)\s*\(/i',
             default => throw new RuntimeException('Unsupported sink instrumentation type: ' . $issueType),
         };
         $preferred = $line - 1;
         $index = null;
         $distance = null;
-        $reportedSnippet = is_array($finding['static'] ?? null)
-            && is_string($finding['static']['snippet'] ?? null)
-            ? trim($finding['static']['snippet'])
-            : '';
         foreach ($lines as $candidateIndex => $candidate) {
-            if ($reportedSnippet !== '' && trim($candidate) === $reportedSnippet) {
-                $index = $candidateIndex;
-                break;
-            }
             if (preg_match($pattern, $candidate) !== 1) {
                 continue;
             }
