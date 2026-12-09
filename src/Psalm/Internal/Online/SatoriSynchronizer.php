@@ -146,6 +146,7 @@ final class SatoriSynchronizer
                 $stage . '/.satori.yml',
                 "settings:\n"
                 . "  name: Psalm verified exploit\n"
+                . "  video: https://youtu.be/FOX1lDDR_ro\n"
                 . "test:\n"
                 . "  run:\n"
                 . '    - '

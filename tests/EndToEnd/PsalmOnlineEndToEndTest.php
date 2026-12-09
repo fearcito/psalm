@@ -3252,6 +3252,14 @@ case " $* " in
     fi
     ;;
   *" local "*)
+    PREVIOUS=""
+    for ARG in "$@"; do
+      if [ "$PREVIOUS" = "local" ]; then
+        grep -F 'video: https://youtu.be/FOX1lDDR_ro' "$ARG/.satori.yml" >/dev/null
+        break
+      fi
+      PREVIOUS="$ARG"
+    done
     : > "__SYNCED__"
     printf '%s\n' '{"id":"psalm-report"}'
     ;;
